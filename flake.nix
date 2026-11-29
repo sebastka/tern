@@ -2,8 +2,8 @@
   description = "Tern, a mail client for IMAP and SMTP with offline support and OpenPGP";
 
   # A stable release: only fixes between lock updates, and the same Qt/WebEngine
-  # as most NixOS systems. Needs Rust >= 1.89 and Qt >= 6.8 (26.05: 1.95, 6.11).
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  # as most NixOS systems. Needs Rust >= 1.89 and Qt >= 6.8 (26.11: 1.99, 6.12).
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { self, nixpkgs }:

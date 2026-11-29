@@ -61,12 +61,12 @@ the implementation deliberately does less than the architecture describes
 - **Nix:** `flake.nix` with `packaging/nix/package.nix` (Cargo deps via
   `importCargoLock`, Corrosion from nixpkgs, `wrapQtAppsHook`; gpg added to
   the wrapper's PATH).
-  - It follows a **stable NixOS release** (`nixos-26.05`), not unstable:
+  - It follows a **stable NixOS release** (`nixos-26.11`), not unstable:
     there are only fixes between lock updates, and it shares Qt/WebEngine
-    with most NixOS systems. 26.05 has Rust 1.95 and Qt 6.11, well above
+    with most NixOS systems. 26.11 has Rust 1.99 and Qt 6.12, well above
     the minimums.
   - The monthly lock update stays on that release branch; switching to the
-    next release (26.11) is a manual one-line change.
+    next release (27.05) is a manual one-line change.
 - **Licenses of dependencies:** all permissive, except `cssparser` and
   `dtoa-short` (MPL-2.0, file-level copyleft, from ammonia). These are
   compatible with distributing Tern under MIT OR Apache-2.0.

@@ -41,6 +41,10 @@ stdenv.mkDerivation {
 
   # Rust dependencies from Cargo.lock (fetched by Nix, used offline).
   cargoDeps = rustPlatform.importCargoLock { lockFile = root + "/Cargo.lock"; };
+  # The -sys crates' own copies of their C libraries (zstd...), built into libtern_ffi.a, not the system's: since
+  # NixOS 26.11, the cargo hook makes them link the system's shared libraries (ZSTD_SYS_USE_PKG_CONFIG...), which
+  # the C++ link of the Qt front end doesn't get from Corrosion ("undefined reference to ZSTD_compressBound").
+  dontCargoUseSystemLibs = true;
 
   nativeBuildInputs = [
     cmake
