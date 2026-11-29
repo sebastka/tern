@@ -19,6 +19,7 @@ mod notify;
 pub mod render;
 mod sort;
 mod source;
+mod time;
 mod tree;
 pub mod types;
 
@@ -860,7 +861,7 @@ impl Inner {
         }
         l.groups = if group_by_date && field == tern_config::ListField::Date {
             let dates = acc.store.dates(folder.folder).unwrap_or_default();
-            groups::date_groups(&l.rows, &dates, threaded, chrono::Local::now().date_naive())
+            groups::date_groups(&l.rows, &dates, threaded, time::today())
         } else {
             Vec::new()
         };
@@ -1119,14 +1120,12 @@ impl Inner {
 
     /// Move messages into folders expanded from an archive pattern.
     fn archive(&self, acc: &AccountRt, keys: &[MessageKey], pattern: &str) -> tern_core::Result<()> {
-        use chrono::Datelike;
         let folders = acc.store.folders()?;
         let delimiter = folders.iter().find_map(|f| f.delimiter.clone()).unwrap_or_else(|| "/".into());
         let ids: Vec<i64> = keys.iter().map(|k| k.id).collect();
         let mut targets: BTreeMap<String, Vec<i64>> = BTreeMap::new();
         for m in acc.store.messages(&ids)? {
-            let date =
-                chrono::DateTime::from_timestamp(m.envelope.date, 0).unwrap_or_default().with_timezone(&chrono::Local);
+            let date = time::local(m.envelope.date);
             let name = pattern
                 .replace("{year}", &format!("{:04}", date.year()))
                 .replace("{month}", &format!("{:02}", date.month()))
@@ -1213,7 +1212,7 @@ impl Inner {
             from: built.from,
             recipients: built.recipients,
             subject: built.subject,
-            queued_at: chrono::Utc::now().timestamp(),
+            queued_at: time::now_unix(),
             attempts: 0,
             last_error: None,
             failed: false,

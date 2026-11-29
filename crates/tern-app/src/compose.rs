@@ -39,9 +39,7 @@ fn quote_text(text: &str) -> String {
 }
 
 fn format_date(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| d.with_timezone(&chrono::Local).format("%a, %d %b %Y %H:%M").to_string())
-        .unwrap_or_default()
+    crate::time::short_local(ts)
 }
 
 /// Body of a new message: room to write, then the signature.
@@ -246,7 +244,7 @@ pub async fn build(draft: &Draft, sender: &Sender<'_>, gpg: &Gpg, forwarded: Opt
         message_id: format!("{}@{domain}", mime::random_token()),
         in_reply_to: Some(clean_msgid(&draft.in_reply_to)).filter(|s| !s.is_empty()),
         references: draft.references.split_whitespace().map(clean_msgid).filter(|s| !s.is_empty()).collect(),
-        date: chrono::Local::now().to_rfc2822(),
+        date: crate::time::rfc2822_now(),
     };
     Ok(Built {
         raw: mime::message(&headers, &content),

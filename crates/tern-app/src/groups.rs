@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 
-use chrono::{Datelike, Days, Local, NaiveDate};
+use jiff::ToSpan;
+use jiff::civil::Date;
 use tern_core::MessageId;
 use tern_core::thread::ThreadRow;
 
@@ -11,31 +12,26 @@ use crate::types::{DateGroup, ListGroup};
 
 /// The section of a message dated `date` (Unix seconds), seen on `today`
 /// (local time). Weeks start on Monday; future dates count as today.
-pub fn classify(date: i64, today: NaiveDate) -> (DateGroup, i32, u32) {
-    let d = chrono::DateTime::from_timestamp(date, 0).unwrap_or_default().with_timezone(&Local).date_naive();
-    let week_start = today - Days::new(today.weekday().num_days_from_monday().into());
+pub fn classify(date: i64, today: Date) -> (DateGroup, i32, u32) {
+    let d = crate::time::local(date).date();
+    let week_start = today.saturating_sub(i64::from(today.weekday().to_monday_zero_offset()).days());
     if d >= today {
         (DateGroup::Today, 0, 0)
-    } else if Some(d) == today.pred_opt() {
+    } else if today.yesterday().is_ok_and(|y| d == y) {
         (DateGroup::Yesterday, 0, 0)
     } else if d >= week_start {
         (DateGroup::ThisWeek, 0, 0)
-    } else if d >= week_start - Days::new(7) {
+    } else if d >= week_start.saturating_sub(7.days()) {
         (DateGroup::LastWeek, 0, 0)
     } else {
-        (DateGroup::Month, d.year(), d.month())
+        (DateGroup::Month, d.year().into(), u32::try_from(d.month()).unwrap_or(1))
     }
 }
 
 /// Section starts for `rows`. In a threaded list a thread (a root row and
 /// the deeper rows after it) is one unit, dated by its newest message,
 /// matching how threads are ordered.
-pub fn date_groups(
-    rows: &[ThreadRow],
-    dates: &HashMap<MessageId, i64>,
-    threaded: bool,
-    today: NaiveDate,
-) -> Vec<ListGroup> {
+pub fn date_groups(rows: &[ThreadRow], dates: &HashMap<MessageId, i64>, threaded: bool, today: Date) -> Vec<ListGroup> {
     let mut groups: Vec<ListGroup> = Vec::new();
     let mut i = 0;
     while i < rows.len() {
@@ -55,20 +51,19 @@ mod tests {
     use super::*;
 
     /// Noon local time on a date, as Unix seconds.
-    fn at(y: i32, m: u32, d: u32) -> i64 {
-        NaiveDate::from_ymd_opt(y, m, d)
-            .unwrap()
-            .and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_local_timezone(Local)
+    fn at(y: i16, m: i8, d: i8) -> i64 {
+        jiff::civil::date(y, m, d)
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .unwrap()
             .timestamp()
+            .as_second()
     }
 
     #[test]
     fn sections() {
         // Wednesday 7 October 2026.
-        let today = NaiveDate::from_ymd_opt(2026, 10, 7).unwrap();
+        let today = jiff::civil::date(2026, 10, 7);
         assert_eq!(classify(at(2026, 10, 7), today).0, DateGroup::Today);
         assert_eq!(classify(at(2026, 10, 9), today).0, DateGroup::Today);
         assert_eq!(classify(at(2026, 10, 6), today).0, DateGroup::Yesterday);
@@ -81,7 +76,7 @@ mod tests {
 
     #[test]
     fn starts_flat_and_threaded() {
-        let today = NaiveDate::from_ymd_opt(2026, 10, 7).unwrap();
+        let today = jiff::civil::date(2026, 10, 7);
         let row = |id, depth| ThreadRow { id, depth, thread_size: 0 };
         let dates: HashMap<i64, i64> = [
             (1, at(2026, 10, 7)),

@@ -31,7 +31,7 @@ impl Raiser {
 
 /// Claim the profile's bus name and serve `Raise`. Keep the connection alive.
 pub async fn serve(profile: &str, sink: Arc<dyn Fn(Event) + Send + Sync>) -> zbus::Result<zbus::Connection> {
-    zbus::connection::Builder::session()?.name(bus_name(profile))?.serve_at(OBJECT_PATH, Raiser { sink })?.build().await
+    zbus::connection::Builder::session().name(bus_name(profile)).serve_at(OBJECT_PATH, Raiser { sink }).build().await
 }
 
 /// Ask the instance owning `profile` to raise its window.

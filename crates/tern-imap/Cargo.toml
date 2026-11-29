@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 async-imap.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 futures.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true

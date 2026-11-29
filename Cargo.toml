@@ -26,13 +26,13 @@ async-imap = { version = "0.12", default-features = false, features = ["runtime-
 async-trait = "0.1"
 base64 = "0.23"
 blake3 = "1"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 cxx = "1"
 cxx-build = "1"
 futures = "0.3"
 hickory-resolver = "0.26"
 html2text = "0.17"
 htmd = "0.5"
+jiff = "1"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "rustls-native-certs", "ring", "pool"] }
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 notify = "8"
@@ -57,7 +57,7 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Only rustls without bundled roots: avatars use the system certificate store.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
 zstd = "0.14"
 
 [profile.release]

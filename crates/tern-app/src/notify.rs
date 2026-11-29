@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use futures::StreamExt;
 use tracing::{debug, warn};
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 use crate::hub::Sink;
 use crate::types::{Event, FolderKey, MessageKey};
@@ -107,7 +107,7 @@ impl Notifier {
             .deserialize()?;
         debug!(?caps, "notification server capabilities");
         let rule =
-            zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(INTERFACE)?.path(PATH)?.build();
+            zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(INTERFACE).path(PATH).build()?;
         // One stream for all signals keeps their order: ActivationToken is
         // sent right before ActionInvoked.
         let mut signals = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
@@ -161,11 +161,11 @@ impl Notifier {
         let body = lines.join("\n");
         let body = if self.markup { escape_markup(&body) } else { body };
         let actions: &[&str] = if self.actions { &["default", "Open"] } else { &[] };
-        let hints: HashMap<&str, Value<'_>> = HashMap::from([
-            ("desktop-entry", Value::from(APP_ID)),
-            ("category", Value::from("email.arrived")),
-            ("urgency", Value::from(1u8)),
-            ("suppress-sound", Value::from(true)),
+        let hints: HashMap<&str, Variant<'_>> = HashMap::from([
+            ("desktop-entry", Variant::from(APP_ID)),
+            ("category", Variant::from("email.arrived")),
+            ("urgency", Variant::from(1u8)),
+            ("suppress-sound", Variant::from(true)),
         ]);
         let reply = self
             .conn
