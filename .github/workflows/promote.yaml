@@ -1,0 +1,76 @@
+---
+name: Promote to stable
+
+# Run by hand: makes a release candidate the "stable" release. The moving tag
+# "stable" is set to its commit (so `github:sebastka/tern/stable` builds it),
+# and its files are copied to the "stable" release under the same names, so
+# https://github.com/sebastka/tern/releases/download/stable/<file> always
+# serves the promoted build.
+#
+#   gh workflow run promote.yaml                       # the newest candidate
+#   gh workflow run promote.yaml -f tag=v0.1.0-rc-...  # a given one
+'on':
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release candidate to promote (empty for the newest)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Find the release candidate
+        run: |
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release list --limit 500 --json tagName,isPrerelease,createdAt \
+              --jq '[.[] | select(.isPrerelease and (.tagName | test("-rc-")))] | sort_by(.createdAt) | last | .tagName // empty')
+          fi
+          case "$TAG" in
+            v*-rc-*) ;;
+            *) echo "::error::not a release candidate: '$TAG'"; exit 1 ;;
+          esac
+          sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+          echo "Promoting $TAG ($sha)"
+          {
+            echo "TAG=$TAG"
+            echo "SHA=$sha"
+          } >> "$GITHUB_ENV"
+      - name: Download and check its files
+        run: |
+          gh release download "$TAG" --dir dist
+          cd dist && sha256sum --check --strict SHA256SUMS
+      - name: Move the stable tag and replace the stable release
+        run: |
+          gh release delete stable --yes 2>/dev/null || true
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/stable" -f sha="$SHA" -F force=true --silent \
+            || gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/stable -f sha="$SHA" --silent
+          # "promoted-from:" is read by rc.yaml, which never deletes that candidate.
+          cat > notes.md <<EOF
+          promoted-from: ${TAG}
+
+          The current stable build: ${TAG}, commit ${SHA}. Same files and install steps as
+          [${TAG}](https://github.com/${GH_REPO}/releases/tag/${TAG}), downloadable here under stable URLs:
+
+          \`\`\`sh
+          curl -fsSLO https://github.com/${GH_REPO}/releases/download/stable/tern-<arch>-linux.closure.zst
+          zstd -dc tern-<arch>-linux.closure.zst | sudo nix-store --import
+          \`\`\`
+          EOF
+          gh release create stable --verify-tag --latest --title "Stable: $TAG" --notes-file notes.md \
+            -- dist/*.closure.zst dist/*.storepath dist/SHA256SUMS

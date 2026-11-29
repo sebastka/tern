@@ -24,6 +24,21 @@ Tern is distributed as a Nix flake, for x86_64 and aarch64 Linux:
 - Install it: `nix profile install github:sebastka/tern`
 - In a NixOS or Home Manager flake: add `github:sebastka/tern` as an input and its `packages.<system>.default` to your packages.
 
+To follow the promoted build, use `github:sebastka/tern/stable`.
+
+### Prebuilt
+
+Every commit on master that passes CI is published as a pre-release `v<version>-rc-<yyyymmdd.hhmm>-<commit>` (UTC), with Tern's whole Nix closure for x86_64 and aarch64. One of them is promoted to the `stable` release by hand (`.github/workflows/promote.yaml`). To install it without building, on a machine with Nix:
+
+```sh
+arch=$(uname -m)   # x86_64 or aarch64
+curl -fsSLO https://github.com/sebastka/tern/releases/download/stable/tern-$arch-linux.closure.zst
+zstd -dc tern-$arch-linux.closure.zst | sudo nix-store --import
+nix profile install $(curl -fsSL https://github.com/sebastka/tern/releases/download/stable/tern-$arch-linux.storepath)
+```
+
+Each release has a `SHA256SUMS` file, and the closures carry a build attestation: `gh attestation verify <file> --repo sebastka/tern`. A NixOS configuration that builds Tern itself reuses the imported paths only if it uses the same nixpkgs as the flake's `flake.lock` (no `inputs.nixpkgs.follows`); otherwise its derivation differs and it builds from source.
+
 ## Building
 
 ```sh

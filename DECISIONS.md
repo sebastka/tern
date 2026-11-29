@@ -32,10 +32,23 @@ the implementation deliberately does less than the architecture describes
     - `nix build`
     - cargo-deny for advisories, bans, licenses and sources
     - yamllint (strict, `.yamllint.yaml`) on every YAML file
-  - **Releases** (`release.yaml`) on `v*` tags: the flake is built for both
-    architectures, then a GitHub release with generated notes is published.
-    No package files: Tern is distributed as a Nix flake. The tag must match
-    the version in Cargo.toml.
+  - **Release candidates** (`rc.yaml`): after CI passes on a master push,
+    the flake is built on x86_64 and aarch64 runners and published as a
+    pre-release `v<version>-rc-<UTC yyyymmdd.hhmm of the commit>-<short hash>`.
+    Each carries Tern's whole runtime closure per architecture
+    (`nix-store --export`, zstd, about 430 MiB), its store path, SHA256SUMS
+    and a build provenance attestation. The 10 newest candidates are kept,
+    plus the promoted one.
+    - A closure, not a binary: a Nix-built Tern references its dependencies by
+      store path. Importing it reuses everything; a configuration building
+      Tern itself only reuses it with the same nixpkgs as `flake.lock`.
+  - **Promotion** (`promote.yaml`, run by hand): copies a candidate's files
+    to the `stable` release (fixed download URLs) and moves the `stable` tag
+    to its commit (`github:sebastka/tern/stable`).
+  - **Final releases** (`release.yaml`) on `v*` tags other than candidates:
+    the flake is built for both architectures and a GitHub release with
+    generated notes is published. The tag must match the version in
+    Cargo.toml.
 - **Workflow hygiene:** every action is pinned to a full commit SHA with the
   version in a comment (`@<sha> # v7.0.1`), which Renovate updates. x86
   jobs run on `ubuntu-latest`. arm64 jobs use `ubuntu-24.04-arm`, because

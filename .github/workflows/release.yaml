@@ -6,7 +6,8 @@ name: Release
 # published. Tern is distributed as a Nix flake: no package files are attached.
 'on':
   push:
-    tags: [v*]
+    # Final versions; release candidates (v*-rc-*) are published by rc.yaml.
+    tags: [v*, "!v*-rc-*"]
   workflow_dispatch:
 
 permissions:
