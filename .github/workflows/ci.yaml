@@ -82,16 +82,59 @@ jobs:
       - run: nix develop -c cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - run: nix develop -c cmake --build build
 
+  # The Nix package, built once per architecture. On master pushes the build is
+  # also exported (Tern's whole runtime closure) and attested, for rc.yaml to
+  # publish as a release candidate without building it again.
   nix:
-    name: Nix flake
-    runs-on: ubuntu-latest
+    name: Nix flake (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-latest}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086  # v31.11.5
-      - run: nix build -L .#tern
+      - id: build
+        run: echo "out=$(nix build -L --no-link --print-out-paths .#tern)" >> "$GITHUB_OUTPUT"
       - run: nix flake check
+      - name: Export the closure
+        if: env.RELEASE == 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+          OUT: ${{ steps.build.outputs.out }}
+        run: |
+          mapfile -t paths < <(nix-store --query --requisites "$OUT")
+          mkdir dist
+          # zstd from the flake's own nixpkgs, the same on both runners.
+          nix-store --export "${paths[@]}" \
+            | nix shell --inputs-from . nixpkgs#zstd -c zstd -T0 -12 -q -o "dist/tern-$ARCH-linux.closure.zst"
+          echo "$OUT" > "dist/tern-$ARCH-linux.storepath"
+          ls -l dist
+      # Provenance: `gh attestation verify <file> --repo sebastka/tern`.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        if: env.RELEASE == 'true'
+        with:
+          subject-path: dist/*.closure.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: env.RELEASE == 'true'
+        with:
+          name: tern-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          # Already compressed.
+          compression-level: 0
+          retention-days: 3
 
   deny:
     name: Advisories and licenses

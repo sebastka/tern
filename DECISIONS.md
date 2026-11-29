@@ -29,12 +29,13 @@ the implementation deliberately does less than the architecture describes
       Dovecot/Mailpit and gpg tests, natively on x86_64 and arm64 runners
     - an MSRV check (`cargo check` with `rust-version`)
     - the Qt build (Debug, warnings as errors) in the flake's dev shell
-    - `nix build`
+    - `nix build` and `nix flake check` on x86_64 and aarch64; on master
+      pushes the same jobs export and attest the closure for `rc.yaml`
     - cargo-deny for advisories, bans, licenses and sources
     - yamllint (strict, `.yamllint.yaml`) on every YAML file
   - **Release candidates** (`rc.yaml`): after CI passes on a master push,
-    the flake is built on x86_64 and aarch64 runners and published as a
-    pre-release `v<version>-rc-<UTC yyyymmdd.hhmm of the commit>-<short hash>`.
+    the closures CI built and tested are published, without building again,
+    as a pre-release `v<version>-rc-<UTC yyyymmdd.hhmm of the commit>-<short hash>`.
     Each carries Tern's whole runtime closure per architecture
     (`nix-store --export`, zstd, about 430 MiB), its store path, SHA256SUMS
     and a build provenance attestation. The 10 newest candidates are kept,
