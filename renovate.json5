@@ -1,0 +1,107 @@
+// Renovate configuration: https://docs.renovatebot.com/configuration-options/
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    "config:recommended",
+    // Keep GitHub Actions pinned by commit SHA, with the version as comment.
+    "helpers:pinGitHubActionDigests",
+  ],
+
+  timezone: "Europe/Paris",
+  schedule: ["* 0-5 * * *"],
+  automergeSchedule: ["* 0-5 * * *"],
+  prHourlyLimit: 0,
+  prConcurrentLimit: 10,
+
+  // Everything but majors merges itself once the required checks pass (see
+  // the default-branch ruleset).
+  automerge: true,
+  platformAutomerge: true,
+  automergeStrategy: "squash",
+  // Let fresh releases settle before they are proposed.
+  minimumReleaseAge: "3 days",
+
+  semanticCommits: "enabled",
+  // Cargo.lock and flake.lock.
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["* 0-5 * * *"],
+  },
+  // flake.lock inputs. The NixOS release branch in flake.nix (nixos-26.11)
+  // is moved to the next release by hand.
+  nix: { enabled: true },
+  vulnerabilityAlerts: {
+    labels: ["security"],
+    schedule: ["at any time"],
+    minimumReleaseAge: null,
+  },
+
+  packageRules: [
+    {
+      description: "Majors are reviewed by hand.",
+      matchUpdateTypes: ["major"],
+      automerge: false,
+      labels: ["major"],
+    },
+    {
+      description: "In Cargo, a 0.x minor bump (0.40 -> 0.41) is semver-incompatible: treat it as a major.",
+      matchManagers: ["cargo"],
+      matchCurrentVersion: "<1.0.0",
+      matchUpdateTypes: ["minor"],
+      automerge: false,
+      labels: ["major"],
+    },
+    {
+      description: "Raise Cargo.toml requirements, not only Cargo.lock.",
+      matchManagers: ["cargo"],
+      rangeStrategy: "bump",
+    },
+    {
+      groupName: "Rust crates (non-major)",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor", "patch"],
+      matchCurrentVersion: ">=1.0.0",
+    },
+    {
+      groupName: "Rust crates (0.x patch)",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["patch"],
+      matchCurrentVersion: "<1.0.0",
+    },
+    {
+      groupName: "GitHub Actions",
+      matchManagers: ["github-actions"],
+      matchDepTypes: ["action"],
+      matchUpdateTypes: ["minor", "patch", "digest", "pin", "pinDigest"],
+    },
+    {
+      groupName: "Container images",
+      matchDatasources: ["docker"],
+      matchUpdateTypes: ["minor", "patch", "digest", "pin", "pinDigest"],
+    },
+    {
+      description: "The build containers are the distributions Tern targets: a new release (fedora:45, debian:forky) is a decision, made by hand.",
+      matchDatasources: ["docker"],
+      matchPackageNames: ["fedora", "debian"],
+      matchUpdateTypes: ["major", "minor"],
+      enabled: false,
+    },
+  ],
+
+  customManagers: [
+    {
+      description: "Container images in workflow matrices (image: \"fedora:44@sha256:...\").",
+      customType: "regex",
+      managerFilePatterns: ["/^\\.github/workflows/.+\\.yaml$/"],
+      matchStrings: ["image: \"?(?<depName>[a-z0-9./-]+):(?<currentValue>[\\w.-]+)@(?<currentDigest>sha256:[a-f0-9]{64})\"?"],
+      datasourceTemplate: "docker",
+    },
+    {
+      description: "yamllint version run by CI through pipx.",
+      customType: "regex",
+      managerFilePatterns: ["/^\\.github/workflows/.+\\.yaml$/"],
+      matchStrings: ["pipx run (?<depName>yamllint)==(?<currentValue>[\\d.]+)"],
+      datasourceTemplate: "pypi",
+    },
+  ],
+}

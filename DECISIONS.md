@@ -25,34 +25,41 @@ the implementation deliberately does less than the architecture describes
   `TERN_TEST_MAILPIT_API` are set, so `cargo test` works anywhere.
 
 - **GitHub (public repo, `sebastka/tern`):**
-  - **CI** (`ci.yaml`) on every push to main and every PR:
+  - **CI** (`ci.yaml`) on every push to master and every PR:
     - fmt, clippy `-D warnings` and all tests, including the live
       Dovecot/Mailpit and gpg tests, natively on x86_64 and arm64 runners
     - an MSRV check (`cargo check` with `rust-version`)
     - the Qt build with warnings as errors on Fedora 44 (newest Qt) and
       Debian 13 (Qt 6.8, the oldest supported)
     - `nix build`
-    - cargo-deny for advisories and licenses
+    - cargo-deny for advisories, bans, licenses and sources
+    - yamllint (strict, `.yamllint.yaml`) on every YAML file
   - **Releases** (`release.yaml`) on `v*` tags: RPM (Fedora 44) and .deb
     (Debian 13) built natively for both architectures, plus a Nix build check,
     published as a GitHub release with SHA256SUMS. The tag must match the
     version in Cargo.toml and the spec.
 - **Workflow hygiene:** every action is pinned to a full commit SHA with the
-  version in a comment (`@<sha> # v7.0.1`), which Dependabot updates. x86
+  version in a comment (`@<sha> # v7.0.1`), which Renovate updates. x86
   jobs run on `ubuntu-latest`. arm64 jobs use `ubuntu-24.04-arm`, because
   GitHub has no "latest" label for arm64 runners. `dtolnay/rust-toolchain`
   has no releases, so it is pinned to a commit of `master` with an explicit
   `toolchain:` input.
-- **Container images are not pinned by digest:**
-  - `fedora:44` and `debian:trixie` in the workflows are fixed releases. Their
-    packages are installed fresh by dnf/apt anyway, and Dependabot can't
-    update `container:` digests.
-  - The test servers in `testenv/compose.yaml` stay on `latest`, untracked;
-    a breaking upstream change shows up as a CI failure to fix then.
-- **Dependabot** (not Renovate): weekly grouped Cargo and Actions updates.
-  It is built in and needs no third-party app. Nix isn't covered, so
-  `update-flake-lock.yaml` refreshes `flake.lock` monthly via a PR (needs
-  "Allow GitHub Actions to create pull requests" in the repo settings).
+- **Container images are pinned by digest**, with the tag kept for reading:
+  - `fedora:44` and `debian:trixie` (CI and release builds) get digest updates
+    from Renovate. Moving to the next release (`fedora:45`, `debian:forky`) is
+    a decision about which distributions Tern targets, made by hand.
+  - The test servers in `testenv/compose.yaml` (Dovecot, Mailpit) are pinned
+    to a version and digest, and updated like the rest.
+- **Renovate** (`renovate.json5`), not Dependabot: one tool for Cargo,
+  GitHub Actions, container images and `flake.lock` (Dependabot has no Nix
+  support). *Changed:* Dependabot plus a monthly `update-flake-lock` workflow
+  came first.
+  - Everything but majors merges itself once the required checks pass. In
+    Cargo a 0.x minor bump (0.40 -> 0.41) is breaking, so it counts as a major.
+  - Fresh releases wait 3 days; security fixes come at any time.
+  - Updates arrive at night (Europe/Paris), grouped: Rust crates, Actions,
+    container images, plus lock-file maintenance for `Cargo.lock` and
+    `flake.lock`.
 - **apt target is Debian 13:** Ubuntu 24.04 / Mint 22 ship Qt 6.4, below
   Tern's 6.8 floor. The .deb is assembled with `dpkg-deb` from the CMake
   install, with dependencies from `dpkg-shlibdeps`, rather than a full
@@ -65,7 +72,7 @@ the implementation deliberately does less than the architecture describes
     there are only fixes between lock updates, and it shares Qt/WebEngine
     with most NixOS systems. 26.11 has Rust 1.99 and Qt 6.12, well above
     the minimums.
-  - The monthly lock update stays on that release branch; switching to the
+  - Renovate's lock updates stay on that release branch; switching to the
     next release (27.05) is a manual one-line change.
 - **Licenses of dependencies:** all permissive, except `cssparser` and
   `dtoa-short` (MPL-2.0, file-level copyleft, from ammonia). These are

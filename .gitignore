@@ -1,6 +1,11 @@
+# Everything starting with a dot is ignored, except what is listed below.
 .*
-!.gitignore
 !.github
+!.envrc
+!.gitignore
+!.yamllint.yaml
+
 /target
 /build
+/result
 /packaging/out
