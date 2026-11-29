@@ -423,8 +423,9 @@ duplicating any of that.
 
 ## 14. Packaging
 
-- **Primary:** a native CMake build (which also builds the Rust crates) and an RPM for Fedora (the main
-  development host is Fedora Asahi on aarch64).
+- **Nix flake only** (`flake.nix`, `packaging/nix/package.nix`), for x86_64 and aarch64 Linux. It wraps the CMake
+  build, which also builds the Rust crates. *Changed:* an RPM for Fedora and a .deb for Debian came first and
+  were dropped.
 - **Flatpak:** postponed. Running the host `gpg` from inside the sandbox
   conflicts with §11 and needs `flatpak-spawn --host` or a portal-based solution.
 

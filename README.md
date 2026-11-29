@@ -18,24 +18,20 @@ at your option.
 
 ## Installing
 
-Packages for x86_64 and aarch64 are attached to each
-[release](https://github.com/sebastka/tern/releases). Tern needs Qt 6.8 or
-newer.
+Tern is distributed as a Nix flake, for x86_64 and aarch64 Linux:
 
-- **Fedora 44+:** `sudo dnf install ./tern-<version>-<release>.fc44.<arch>.rpm`
-- **Debian 13 "trixie"+, Ubuntu 25.04+:** `sudo apt install ./tern_<version>-1_<arch>.deb`
-  (not Ubuntu 24.04 / Linux Mint 22: their Qt 6.4 is too old)
-- **Nix:** `nix profile install github:sebastka/tern`, or run it once with
-  `nix run github:sebastka/tern`
-
-Each release has a `SHA256SUMS` file to check the downloads.
+- Run it once: `nix run github:sebastka/tern`
+- Install it: `nix profile install github:sebastka/tern`
+- In a NixOS or Home Manager flake: add `github:sebastka/tern` as an input and its `packages.<system>.default` to your packages.
 
 ## Building
 
-Requirements: Rust ≥ 1.89, CMake ≥ 3.24, Ninja, GCC ≥ 14 or Clang ≥ 18,
-Qt ≥ 6.8 with QtWebEngine, and `gpg` at runtime.
-[Corrosion](https://github.com/corrosion-rs/corrosion) is used if installed,
-otherwise it is fetched at configure time.
+```sh
+nix build .#tern      # the package, in ./result
+nix develop           # a shell with every build tool (Rust, CMake, Qt, Corrosion)
+```
+
+In `nix develop`, the CMake build runs as usual:
 
 ```sh
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -43,27 +39,9 @@ cmake --build build
 ./build/frontends/qt/tern            # or: tern --profile work
 ```
 
-On Fedora:
-
-```sh
-sudo dnf install cmake ninja-build gcc-c++ cargo rust corrosion \
-    qt6-qtbase-devel qt6-qtwebengine-devel
-```
-
 The Rust crates also build and test on their own: `cargo test --workspace`.
 
-The packages are built by [.github/workflows/release.yaml](.github/workflows/release.yaml)
-when a `v<version>` tag is pushed. Locally:
-
-- `.deb`: `packaging/build-deb.sh` on Debian 13 (or in a `debian:trixie` container)
-- Nix: `nix build .#tern`; `nix develop` gives a shell with all build tools
-
-An RPM spec is in [packaging/tern.spec](packaging/tern.spec).
-`packaging/build-rpm.sh [x86_64|aarch64]` builds it in a Fedora 44 container
-(aarch64 is emulated on x86_64 hosts and needs `qemu-user-static`); the RPMs
-land in `packaging/out/`. To build directly, create the sources with
-`packaging/make-sources.sh` and run `rpmbuild -ba packaging/tern.spec` with
-the tarballs in `~/rpmbuild/SOURCES`.
+Outside Nix, the build needs Rust ≥ 1.89, CMake ≥ 3.24, Ninja, GCC ≥ 14 or Clang ≥ 18, Qt ≥ 6.8 with QtWebEngine, libcanberra, and `gpg` at runtime. [Corrosion](https://github.com/corrosion-rs/corrosion) is used if installed, otherwise it is fetched at configure time. These builds aren't tested in CI.
 
 ## Configuration
 

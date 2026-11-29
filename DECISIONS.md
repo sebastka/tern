@@ -15,10 +15,9 @@ the implementation deliberately does less than the architecture describes
 - **Workspace dependencies** are declared once in the root `Cargo.toml`.
 - **TLS crypto provider: `ring`** (for both rustls and lettre), not
   `aws-lc-rs`: it builds without CMake/NASM on both x86_64 and aarch64.
-- **Test machine** (zeus, Linux Mint 22.1 / Ubuntu 24.04): Qt 6.8.3 is
-  installed with `aqtinstall` into `~/Qt` because the distribution ships only
-  Qt 6.4. GCC 14 from the distribution. CMake and Ninja come from `uv tool`.
-  The Fedora build uses the system Qt.
+- **Development environment:** `nix develop` (the flake's dev shell) has Rust,
+  CMake, Ninja, Corrosion, Qt and libcanberra; the CMake build and
+  `cargo test` run in it.
 - **Test servers**: `testenv/compose.yaml` runs Dovecot 2.4 (IMAP, with
   every extension we use) and Mailpit (SMTP sink) on loopback. Integration
   tests are skipped unless `TERN_TEST_IMAP` / `TERN_TEST_SMTP` /
@@ -29,15 +28,14 @@ the implementation deliberately does less than the architecture describes
     - fmt, clippy `-D warnings` and all tests, including the live
       Dovecot/Mailpit and gpg tests, natively on x86_64 and arm64 runners
     - an MSRV check (`cargo check` with `rust-version`)
-    - the Qt build with warnings as errors on Fedora 44 (newest Qt) and
-      Debian 13 (Qt 6.8, the oldest supported)
+    - the Qt build (Debug, warnings as errors) in the flake's dev shell
     - `nix build`
     - cargo-deny for advisories, bans, licenses and sources
     - yamllint (strict, `.yamllint.yaml`) on every YAML file
-  - **Releases** (`release.yaml`) on `v*` tags: RPM (Fedora 44) and .deb
-    (Debian 13) built natively for both architectures, plus a Nix build check,
-    published as a GitHub release with SHA256SUMS. The tag must match the
-    version in Cargo.toml and the spec.
+  - **Releases** (`release.yaml`) on `v*` tags: the flake is built for both
+    architectures, then a GitHub release with generated notes is published.
+    No package files: Tern is distributed as a Nix flake. The tag must match
+    the version in Cargo.toml.
 - **Workflow hygiene:** every action is pinned to a full commit SHA with the
   version in a comment (`@<sha> # v7.0.1`), which Renovate updates. x86
   jobs run on `ubuntu-latest`. arm64 jobs use `ubuntu-24.04-arm`, because
@@ -45,11 +43,8 @@ the implementation deliberately does less than the architecture describes
   has no releases, so it is pinned to a commit of `master` with an explicit
   `toolchain:` input.
 - **Container images are pinned by digest**, with the tag kept for reading:
-  - `fedora:44` and `debian:trixie` (CI and release builds) get digest updates
-    from Renovate. Moving to the next release (`fedora:45`, `debian:forky`) is
-    a decision about which distributions Tern targets, made by hand.
-  - The test servers in `testenv/compose.yaml` (Dovecot, Mailpit) are pinned
-    to a version and digest, and updated like the rest.
+  the test servers in `testenv/compose.yaml` (Dovecot, Mailpit), updated by
+  Renovate like the rest.
 - **Renovate** (`renovate.json5`), not Dependabot: one tool for Cargo,
   GitHub Actions, container images and `flake.lock` (Dependabot has no Nix
   support). *Changed:* Dependabot plus a monthly `update-flake-lock` workflow
@@ -60,11 +55,9 @@ the implementation deliberately does less than the architecture describes
   - Updates arrive at night (Europe/Paris), grouped: Rust crates, Actions,
     container images, plus lock-file maintenance for `Cargo.lock` and
     `flake.lock`.
-- **apt target is Debian 13:** Ubuntu 24.04 / Mint 22 ship Qt 6.4, below
-  Tern's 6.8 floor. The .deb is assembled with `dpkg-deb` from the CMake
-  install, with dependencies from `dpkg-shlibdeps`, rather than a full
-  `debian/` source package. Debian 13's Rust (1.85) is below the MSRV, so the
-  build uses rustup (build time only).
+- **Nix only:** Tern is built and distributed as a Nix flake. *Changed:*
+  RPM (Fedora 44) and .deb (Debian 13) packages, with their CI builds, came
+  first and were dropped: only the flake is used.
 - **Nix:** `flake.nix` with `packaging/nix/package.nix` (Cargo deps via
   `importCargoLock`, Corrosion from nixpkgs, `wrapQtAppsHook`; gpg added to
   the wrapper's PATH).

@@ -79,23 +79,9 @@
       matchDatasources: ["docker"],
       matchUpdateTypes: ["minor", "patch", "digest", "pin", "pinDigest"],
     },
-    {
-      description: "The build containers are the distributions Tern targets: a new release (fedora:45, debian:forky) is a decision, made by hand.",
-      matchDatasources: ["docker"],
-      matchPackageNames: ["fedora", "debian"],
-      matchUpdateTypes: ["major", "minor"],
-      enabled: false,
-    },
   ],
 
   customManagers: [
-    {
-      description: "Container images in workflow matrices (image: \"fedora:44@sha256:...\").",
-      customType: "regex",
-      managerFilePatterns: ["/^\\.github/workflows/.+\\.yaml$/"],
-      matchStrings: ["image: \"?(?<depName>[a-z0-9./-]+):(?<currentValue>[\\w.-]+)@(?<currentDigest>sha256:[a-f0-9]{64})\"?"],
-      datasourceTemplate: "docker",
-    },
     {
       description: "yamllint version run by CI through pipx.",
       customType: "regex",

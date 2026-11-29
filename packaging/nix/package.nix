@@ -33,7 +33,6 @@ stdenv.mkDerivation {
       !(lib.elem rel [
         "target"
         "build"
-        "packaging/out"
         "testenv/.demo"
         "result"
       ]);
