@@ -74,11 +74,21 @@ jobs:
   qt:
     name: Qt frontend
     runs-on: ubuntu-latest
+    env:
+      # Smaller and faster to build; this job only checks that it compiles.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086  # v31.11.5
+      # Cargo's output, for the third-party crates: sources checked out anew are newer, so Tern's own are always rebuilt.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            build/cargo
+          key: qt-cargo-${{ hashFiles('Cargo.lock', 'flake.lock', '**/Cargo.toml', 'CMakeLists.txt') }}
       - run: nix develop -c cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - run: nix develop -c cmake --build build
 
@@ -105,6 +115,32 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086  # v31.11.5
+      # The third-party crates, compiled (tern.cargoArtifacts) and vendored (tern.cargoDeps), as a Nix binary cache in
+      # GitHub's: built again only when they change. A PR's cache is its own, so master only reads what master wrote.
+      - name: Name the compiled crates
+        id: crates
+        run: |
+          {
+            echo "out=$(nix eval --raw .#tern.cargoArtifacts.outPath)"
+            echo "vendor=$(nix eval --raw .#tern.cargoDeps.outPath)"
+          } >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/nix-crates
+          key: nix-crates-${{ steps.crates.outputs.out }}
+      - name: Load the compiled crates
+        if: steps.cache.outputs.cache-hit == 'true'
+        env:
+          PATHS: ${{ steps.crates.outputs.out }} ${{ steps.crates.outputs.vendor }}
+        run: |
+          read -ra paths <<< "$PATHS"
+          nix copy --no-check-sigs --from "file://$HOME/nix-crates" "${paths[@]}"
+      - name: Compile the crates
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          nix build -L --no-link .#tern.cargoArtifacts
+          nix copy --to "file://$HOME/nix-crates?compression=zstd" .#tern.cargoArtifacts .#tern.cargoDeps
       - id: build
         run: echo "out=$(nix build -L --no-link --print-out-paths .#tern)" >> "$GITHUB_OUTPUT"
       - run: nix flake check

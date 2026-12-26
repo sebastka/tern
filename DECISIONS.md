@@ -81,6 +81,8 @@ the implementation deliberately does less than the architecture describes
     the minimums.
   - Renovate's lock updates stay on that release branch; switching to the
     next release (27.05) is a manual one-line change.
+  - **The third-party crates are a derivation of their own** (`tern.cargoArtifacts`): they are compiled from the manifests and `Cargo.lock` alone, through the same CMake and Corrosion call, and Tern's build starts from the result. A commit then compiles only Tern's own crates and the C++. It relies on both builds having the same environment and paths, so it is made with `overrideAttrs` from the package itself.
+  - **CI keeps them between runs** in GitHub's cache, as a Nix binary cache with the vendored sources, under a key that is the derivation's output path: it changes exactly when they must be built again. The Qt job caches its cargo directory in the same way, keyed by the manifests and lock files.
 - **Licenses of dependencies:** all permissive, except `cssparser` and
   `dtoa-short` (MPL-2.0, file-level copyleft, from ammonia). These are
   compatible with distributing Tern under MIT OR Apache-2.0.
