@@ -117,12 +117,8 @@ impl Party {
             .args(["--with-colons", "--list-keys"])
             .output()
             .ok()?;
-        let fpr = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find(|l| l.starts_with("fpr:"))?
-            .split(':')
-            .nth(9)?
-            .to_owned();
+        let fpr =
+            String::from_utf8_lossy(&out.stdout).lines().find(|l| l.starts_with("fpr:"))?.split(':').nth(9)?.to_owned();
         Some(Self { home, email: email.into(), fpr })
     }
 
