@@ -596,6 +596,10 @@ void ComposeWindow::setUnmodified()
 
 void ComposeWindow::touched()
 {
+    if (m_showsSaved && modified()) {
+        m_showsSaved = false;
+        m_saveState->clear();
+    }
     if (m_autosave && !m_autosave->isActive() && !m_done)
         m_autosave->start();
 }
@@ -632,6 +636,7 @@ void ComposeWindow::saveDraft(bool thenClose)
     m_savingFields = fields();
     m_savingBody = body();
     m_pending = core().save_draft(currentDraft());
+    m_showsSaved = false;
     m_saveState->setText(tr("Saving…"));
     m_saveState->setToolTip({});
     // As when sending: come back if it fails.
@@ -656,6 +661,7 @@ void ComposeWindow::draftSaved(const QString &error, const Key &message)
     m_draft.recovered = false;
     m_savedFields = m_savingFields;
     m_savedBody = m_savingBody;
+    m_showsSaved = true;
     m_saveState->setText(tr("Draft saved"));
     // Typed while it was being saved?
     const bool more = modified();
