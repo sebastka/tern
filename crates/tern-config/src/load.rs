@@ -441,12 +441,18 @@ fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &
         if tls == TlsMode::InsecurePlaintext && !is_loopback(host) {
             push(format!("{proto}.tls = \"insecure-plaintext\" is only allowed for localhost"));
         }
-        match (&pw.command, &pw.keyring) {
-            (Some(_), Some(_)) => push(format!("{proto}.password: set either `command` or `keyring`, not both")),
-            (None, None) => push(format!("{proto}.password: set `command` or `keyring`")),
-            (Some(c), None) if c.trim().is_empty() => push(format!("{proto}.password.command must not be empty")),
-            (None, Some(k)) if k.trim().is_empty() => push(format!("{proto}.password.keyring must not be empty")),
-            _ => {}
+        match pw {
+            Some(pw) => validate_secret(&format!("{proto}.password"), pw, &mut push),
+            None if c.oauth2.is_none() => {
+                push(format!("{proto}.password: set `command` or `keyring` (or `[oauth2]` for the account)"))
+            }
+            None => {}
+        }
+    }
+    if let Some(o) = &c.oauth2 {
+        validate_oauth2(o, &mut push);
+        if c.imap.password.is_some() || c.smtp.password.is_some() {
+            push("[oauth2] replaces the passwords: remove imap.password and smtp.password".into());
         }
     }
     if let Some(p) = &c.pgp {
@@ -457,6 +463,48 @@ fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &
     }
     validate_patterns("sync.idle_folders", &c.sync.idle_folders, &mut push);
     validate_patterns("sync.exclude_folders", &c.sync.exclude_folders, &mut push);
+}
+
+fn validate_secret(key: &str, s: &PasswordSource, push: &mut impl FnMut(String)) {
+    match (&s.command, &s.keyring) {
+        (Some(_), Some(_)) => push(format!("{key}: set either `command` or `keyring`, not both")),
+        (None, None) => push(format!("{key}: set `command` or `keyring`")),
+        (Some(c), None) if c.trim().is_empty() => push(format!("{key}.command must not be empty")),
+        (None, Some(k)) if k.trim().is_empty() => push(format!("{key}.keyring must not be empty")),
+        _ => {}
+    }
+}
+
+fn validate_oauth2(o: &OAuth2Config, push: &mut impl FnMut(String)) {
+    if o.client_id.trim().is_empty() {
+        push("oauth2.client_id must not be empty".into());
+    }
+    if let Some(s) = &o.client_secret {
+        validate_secret("oauth2.client_secret", s, push);
+    }
+    if let Some(t) = &o.tenant {
+        if o.provider != Some(OAuth2Provider::Microsoft) {
+            push("oauth2.tenant only applies to provider = \"microsoft\"".into());
+        } else if t.is_empty() || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)) {
+            push(format!("oauth2.tenant {t:?} is not a domain or tenant id"));
+        }
+    }
+    if o.provider.is_none() && (o.auth_url.is_none() || o.token_url.is_none() || o.scopes.is_none()) {
+        push("oauth2: set provider (\"google\" or \"microsoft\"), or auth_url, token_url and scopes".into());
+    }
+    for (key, url) in [("auth_url", &o.auth_url), ("token_url", &o.token_url)] {
+        let Some(url) = url else { continue };
+        let host = |rest: &str| rest.split(['/', ':', '?']).next().unwrap_or_default().to_owned();
+        let ok = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+            (Some(rest), _) => !host(rest).is_empty(),
+            // Local test servers.
+            (_, Some(rest)) => is_loopback(&host(rest)),
+            _ => false,
+        };
+        if !ok || url.contains(char::is_whitespace) || url.contains('#') {
+            push(format!("oauth2.{key} {url:?} is not an https:// address"));
+        }
+    }
 }
 
 fn looks_like_address(s: &str) -> bool {
@@ -742,7 +790,12 @@ encrypt_when_possible = true
         let check = |key: &str| {
             let mut issues = Vec::new();
             validate_pgp(
-                &PgpConfig { key: key.into(), sign_by_default: false, encrypt_when_possible: false },
+                &PgpConfig {
+                    key: key.into(),
+                    sign_by_default: false,
+                    encrypt_when_possible: false,
+                    encrypt_subject: true,
+                },
                 &mut |m| issues.push(m),
             );
             issues
@@ -762,6 +815,37 @@ encrypt_when_possible = true
         assert!(r.allows("news@LWN.net"));
         assert!(r.allows("a@b.c"));
         assert!(!r.allows("x@b.c"));
+    }
+
+    #[test]
+    fn oauth2() {
+        let load = |oauth2: &str, password: &str| {
+            let t = tempfile::tempdir().unwrap();
+            let text = ACCOUNT.lines().filter(|l| !l.starts_with("password.")).collect::<Vec<_>>().join("\n");
+            let text = ["[smtp]", "[pgp]"].iter().fold(text, |t, s| t.replace(s, &format!("{password}\n{s}")));
+            let text = text + "\n" + oauth2;
+            write(t.path(), "profiles/p/accounts/a.toml", &text);
+            load_profile(t.path(), "p").map(|p| p.accounts[0].config.oauth2.clone()).map_err(|e| e.to_string())
+        };
+        let o = load("[oauth2]\nprovider = \"google\"\nclient_id = \"x\"\n", "").unwrap().unwrap();
+        assert_eq!(o.endpoints().token_url, "https://oauth2.googleapis.com/token");
+        let ms = "[oauth2]\nprovider = \"microsoft\"\nclient_id = \"x\"\ntenant = \"example.org\"\n";
+        let e = load(ms, "").unwrap().unwrap().endpoints();
+        assert_eq!(e.auth_url, "https://login.microsoftonline.com/example.org/oauth2/v2.0/authorize");
+        assert_eq!(e.redirect_host, "localhost");
+
+        let pw = "password.command = \"x\"";
+        assert!(load("", "").unwrap_err().contains("imap.password"));
+        assert!(load(ms, pw).unwrap_err().contains("replaces the passwords"));
+        assert!(load("[oauth2]\nclient_id = \"x\"\n", "").unwrap_err().contains("set provider"));
+        let custom = |url: &str| {
+            format!("[oauth2]\nclient_id = \"x\"\nauth_url = \"{url}\"\ntoken_url = \"{url}\"\nscopes = [\"mail\"]\n")
+        };
+        assert!(load(&custom("https://id.example.org/token"), "").is_ok());
+        assert!(load(&custom("http://127.0.0.1:99/token"), "").is_ok());
+        assert!(load(&custom("http://id.example.org/token"), "").unwrap_err().contains("not an https"));
+        assert!(load(&custom("http://127.0.0.1@evil.example/"), "").is_err());
+        assert!(load(&ms.replace("example.org", "a/b"), "").unwrap_err().contains("tenant"));
     }
 
     #[test]

@@ -340,6 +340,8 @@ pub enum AccountState {
     Offline,
     /// Needs user action (e.g. authentication failed).
     Error,
+    /// The user must sign in through the browser: `App::sign_in`.
+    SignIn,
 }
 
 /// Events delivered to the frontend through the registered callback, on a
@@ -394,6 +396,10 @@ pub enum Event {
     /// Non-fatal error to show in the status bar.
     Error {
         text: String,
+    },
+    /// Open this address in the user's browser (result of `sign_in`).
+    OpenUrl {
+        url: String,
     },
     /// Another `tern` process asked this one to show itself.
     RaiseWindow {

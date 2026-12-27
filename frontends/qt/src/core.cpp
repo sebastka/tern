@@ -66,6 +66,10 @@ public:
     {
         post([t = qs(text)](EventBridge *b) { Q_EMIT b->error(t); });
     }
+    void open_url(rust::String url) const override
+    {
+        post([u = qs(url)](EventBridge *b) { Q_EMIT b->openUrl(u); });
+    }
     void raise_window(rust::String token) const override
     {
         post([t = qs(token)](EventBridge *b) { Q_EMIT b->raiseWindow(t); });

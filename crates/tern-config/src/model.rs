@@ -114,12 +114,32 @@ pub struct UiConfig {
     pub prefer_plain_text: bool,
     /// Show message lists threaded (JWZ) instead of flat.
     pub threaded: bool,
+    pub layout: WindowLayout,
+    /// Darken HTML mail when the desktop uses a dark theme.
+    pub dark_html: bool,
     pub message_list: MessageListConfig,
+}
+
+/// Where the message is shown.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowLayout {
+    /// Below the message list.
+    #[default]
+    Classic,
+    /// To the right of it.
+    Wide,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        Self { prefer_plain_text: false, threaded: true, message_list: MessageListConfig::default() }
+        Self {
+            prefer_plain_text: false,
+            threaded: true,
+            layout: WindowLayout::Classic,
+            dark_html: false,
+            message_list: MessageListConfig::default(),
+        }
     }
 }
 
@@ -259,6 +279,8 @@ pub struct AccountConfig {
     pub display_name: Option<String>,
     pub imap: ImapConfig,
     pub smtp: SmtpConfig,
+    /// Sign in through the browser instead of with a password.
+    pub oauth2: Option<OAuth2Config>,
     pub pgp: Option<PgpConfig>,
     #[serde(default)]
     pub sync: SyncConfig,
@@ -285,7 +307,8 @@ pub struct ImapConfig {
     #[serde(default)]
     pub tls: TlsMode,
     pub username: String,
-    pub password: PasswordSource,
+    /// Without it, `[oauth2]` is used.
+    pub password: Option<PasswordSource>,
 }
 
 impl ImapConfig {
@@ -306,7 +329,8 @@ pub struct SmtpConfig {
     #[serde(default)]
     pub tls: TlsMode,
     pub username: String,
-    pub password: PasswordSource,
+    /// Without it, `[oauth2]` is used.
+    pub password: Option<PasswordSource>,
     /// Append sent mail to the Sent folder. Set to `false` for servers that
     /// already store submitted mail there (e.g. Gmail).
     #[serde(default = "yes")]
@@ -369,6 +393,74 @@ pub struct PasswordSource {
     pub keyring: Option<String>,
 }
 
+/// `[oauth2]` in an account file. Tern has no registration of its own with the
+/// providers, so the user brings a client id.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OAuth2Config {
+    /// Fills in the addresses and scopes; without it they must be given.
+    pub provider: Option<OAuth2Provider>,
+    pub client_id: String,
+    /// Google gives desktop applications one; Microsoft forbids it.
+    pub client_secret: Option<PasswordSource>,
+    /// Microsoft only: the organization (domain or id). Default: `common`.
+    pub tenant: Option<String>,
+    pub auth_url: Option<String>,
+    pub token_url: Option<String>,
+    pub scopes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OAuth2Provider {
+    Google,
+    Microsoft,
+}
+
+/// Where and how to sign in, from [`OAuth2Config`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuth2Endpoints {
+    pub auth_url: String,
+    pub token_url: String,
+    /// Space-separated.
+    pub scope: String,
+    /// Host of the loopback redirect address. Microsoft ignores the port only
+    /// for `localhost`; Google advises against that name.
+    pub redirect_host: &'static str,
+}
+
+impl OAuth2Config {
+    pub fn endpoints(&self) -> OAuth2Endpoints {
+        let (auth_url, token_url, scope, redirect_host) = match self.provider {
+            Some(OAuth2Provider::Google) => (
+                "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
+                "https://oauth2.googleapis.com/token".to_owned(),
+                "https://mail.google.com/",
+                "127.0.0.1",
+            ),
+            Some(OAuth2Provider::Microsoft) => {
+                let base = format!(
+                    "https://login.microsoftonline.com/{}/oauth2/v2.0",
+                    self.tenant.as_deref().unwrap_or("common")
+                );
+                (
+                    format!("{base}/authorize"),
+                    format!("{base}/token"),
+                    "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+                    "localhost",
+                )
+            }
+            None => (String::new(), String::new(), "", "127.0.0.1"),
+        };
+        OAuth2Endpoints {
+            auth_url: self.auth_url.clone().unwrap_or(auth_url),
+            token_url: self.token_url.clone().unwrap_or(token_url),
+            scope: self.scopes.as_ref().map_or_else(|| scope.to_owned(), |s| s.join(" ")),
+            redirect_host,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PgpConfig {
@@ -378,6 +470,9 @@ pub struct PgpConfig {
     pub sign_by_default: bool,
     #[serde(default)]
     pub encrypt_when_possible: bool,
+    /// Encrypt the subject too (RFC 9788); servers see "[...]".
+    #[serde(default = "yes")]
+    pub encrypt_subject: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]

@@ -48,6 +48,29 @@ pub enum Lookup {
     Failed,
 }
 
+/// HTTP client with short timeouts and the system certificate store, like IMAP
+/// and SMTP.
+pub(crate) fn http_agent(https_only: bool, max_redirects: u32) -> ureq::Agent {
+    let certs: Vec<ureq::tls::Certificate<'static>> = rustls_native_certs::load_native_certs()
+        .certs
+        .iter()
+        .map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned())
+        .collect();
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
+        // ring, like the rest of Tern's TLS.
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .https_only(https_only)
+        .max_redirects(max_redirects)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .user_agent("Tern")
+        .build()
+        .into()
+}
+
 pub struct Avatars {
     dir: PathBuf,
     agent: OnceLock<ureq::Agent>,
@@ -77,7 +100,7 @@ fn valid_domain(d: &str) -> bool {
         })
 }
 
-fn percent(s: &str) -> String {
+pub(crate) fn percent(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
@@ -197,27 +220,7 @@ impl Avatars {
     }
 
     fn agent(&self) -> &ureq::Agent {
-        self.agent.get_or_init(|| {
-            // The system certificate store, like IMAP and SMTP.
-            let certs: Vec<ureq::tls::Certificate<'static>> = rustls_native_certs::load_native_certs()
-                .certs
-                .iter()
-                .map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned())
-                .collect();
-            let tls = ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
-                // ring, like the rest of Tern's TLS.
-                .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
-                .build();
-            ureq::Agent::config_builder()
-                .tls_config(tls)
-                .https_only(true)
-                .max_redirects(3)
-                .timeout_global(Some(Duration::from_secs(8)))
-                .user_agent("Tern")
-                .build()
-                .into()
-        })
+        self.agent.get_or_init(|| http_agent(true, 3))
     }
 
     /// GET `url`: Ok(Some(body)) on success, Ok(None) on an HTTP error

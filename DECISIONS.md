@@ -101,6 +101,7 @@ the implementation deliberately does less than the architecture describes
   (`"service=mail account=work"`), or one bare word `x`, which is shorthand
   for `service=tern entry=x`. Locked items are unlocked through the Secret
   Service prompt.
+- **`[oauth2]` replaces both passwords;** a mix is an error. No client id is shipped: Tern isn't registered with any provider, and borrowing another program's id would break their terms. Microsoft clients must not send a secret, Google's desktop clients get one, so `client_secret` is optional and given like a password. Addresses must be `https`, except on loopback.
 - **Extra settings not in the architecture example:**
   - `tern.toml`: `[ui] prefer_plain_text`, `[ui] threaded`,
     `[gpg] program`, `[gpg] wkd_lookup`.
@@ -151,9 +152,10 @@ the implementation deliberately does less than the architecture describes
 - **QRESYNC is not used yet:** flags use CONDSTORE `CHANGEDSINCE`, and
   expunges use the UID diff above. QRESYNC (`VANISHED`) would save the
   diff on very large folders; `async-imap` has no support for it.
-- **Not used yet:** `COMPRESS=DEFLATE`, `LIST-STATUS`, `ESEARCH`.
-  async-imap's deflate stream changes the session type; we will add it once
-  the sync has been profiled on real mailboxes.
+- **`LIST-STATUS`:** the folder list brings UIDVALIDITY, UIDNEXT, MESSAGES and HIGHESTMODSEQ of every folder. If they all equal the local state, the folder isn't selected. Without `CONDSTORE` every folder is still selected, because flag changes wouldn't show. async-imap has no API for it; the answers are read with its lower-level functions.
+- **`COMPRESS=DEFLATE`** is used on the sync connection, not on the IDLE ones, which are silent. Compression and encrypted connections together can leak secrets if an attacker can mix their text with a secret (CRIME); passwords and tokens are sent before compression starts.
+- **An extension the server announces but refuses** isn't tried again by that connection's backend; the sync goes on without it.
+- **Not used yet:** `ESEARCH`.
 - **Headers first, newest first:** header batches go from the highest UID
   down, so the newest mail appears first. Bodies are downloaded after all
   folders are indexed.
@@ -243,8 +245,11 @@ the implementation deliberately does less than the architecture describes
 - **Inline PGP** (read only) covers only the text part, so when a message
   uses it, the HTML alternative is not shown. Otherwise a "good signature"
   badge could appear over HTML that nobody signed.
-- **Known limitation:** the Subject of encrypted mail is not protected
-  (no "protected headers" yet).
+- **Encrypted subject (RFC 9788, `hp="cipher"`):** the encrypted part repeats the header fields, and the subject outside is `[...]`. The older `protected-headers="v1"` is written and read too, for other clients.
+  - Only the subject is read from inside, and only from an encrypted message that marks it as protected. Addresses shown are always those the servers saw, so an encrypted message can't show a different sender.
+  - `encrypt_subject = false` doesn't apply to replies to encrypted mail, which would repeat a subject that was hidden, nor to encrypted drafts.
+  - Learnt subjects are kept in memory by blob, never in SQLite. The outbox index is in clear too: it says "encrypted message".
+  - No copy of the subject is added to the text for clients without support ("legacy display"): it would show twice elsewhere.
 
 ## Rendering policy (`tern-app::render`)
 
@@ -292,6 +297,11 @@ the implementation deliberately does less than the architecture describes
   don't repeat endlessly.
 - **Passwords are resolved once per account run** and kept in memory. SMTP
   reuses the IMAP password when both use the same source.
+- **OAuth2 (`oauth.rs`):** authorization code with PKCE and a random `state`; the browser returns to a listener on the loopback interface that only lives during the sign-in (RFC 8252). Requests without the right `state` are ignored.
+  - Google advises `127.0.0.1` in the redirect address; Microsoft ignores the port only for `localhost`, where Tern also listens on `::1`.
+  - Access tokens stay in memory and are renewed 2 minutes before they expire. A token refused by the server is renewed once. Microsoft replaces the refresh token each time, so the new one is stored at once.
+  - The keyring entry is found by profile, account, user, client id and token address: after a change of provider, a token never goes to the wrong one.
+  - A refused token leaves mail in the outbox and never reopens it as rejected. The account state is `SignIn`, and its IDLE connections wait for the sign-in.
 - **Single instance:** the profile lock file plus the D-Bus name
   `fr.karlsen.Tern.p_<profile>` with a `Raise(activation_token)` method on
   `/fr/karlsen/Tern` (interface `fr.karlsen.Tern1`). The XDG activation
@@ -439,6 +449,8 @@ the implementation deliberately does less than the architecture describes
   to Unicode glyphs (★ ● ↩ 📎 🔒) when the theme has no mail icons.
 - **Single-letter shortcuts** (A, M, S, T) only work while the message list
   has focus, so typing in the search field isn't hijacked. The reading keys (Space, N, P) work in the message too.
+- **Wide layout** turns the splitter between list and message. Splitter position and column widths are stored separately for each layout.
+- **Dark HTML mail** uses Chromium's own darkening (`ForceDarkMode`), off by default because it changes the sender's colors. It leaves alone pages that support dark colors, such as Tern's plain-text view.
 - **`mailto:` links from other applications:** the desktop file registers Tern as a handler (`tern <url>`). A running Tern gets the link through the D-Bus method `Compose(url, activation_token)`, next to `Raise`. If Tern would ask for a profile, any running one is used. Only `to`, `cc`, `bcc`, `subject` and `body` are read: a web page must not be able to attach files.
 
 ## Verification so far

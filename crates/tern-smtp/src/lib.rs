@@ -8,7 +8,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use lettre::address::Envelope;
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
@@ -28,7 +28,10 @@ pub struct SmtpSettings {
     pub port: u16,
     pub security: Security,
     pub username: String,
+    /// The access token if `oauth`.
     pub password: String,
+    /// Log in with SASL XOAUTH2.
+    pub oauth: bool,
 }
 
 impl fmt::Debug for SmtpSettings {
@@ -50,10 +53,14 @@ pub enum SendError {
     /// The server refused (5xx, bad address, authentication).
     #[error("rejected: {0}")]
     Permanent(String),
+    /// The server refused the access token; the message is fine.
+    #[error("sign-in refused: {0}")]
+    TokenRefused(String),
 }
 
 pub struct Sender {
     transport: AsyncSmtpTransport<Tokio1Executor>,
+    oauth: bool,
 }
 
 impl Sender {
@@ -66,11 +73,12 @@ impl Sender {
             Security::StartTls => builder.tls(Tls::Required(tls()?)),
             Security::Plaintext => builder.tls(Tls::None),
         };
+        let builder = if s.oauth { builder.authentication(vec![Mechanism::Xoauth2]) } else { builder };
         let transport = builder
             .credentials(Credentials::new(s.username.clone(), s.password.clone()))
             .timeout(Some(std::time::Duration::from_secs(120)))
             .build();
-        Ok(Self { transport })
+        Ok(Self { transport, oauth: s.oauth })
     }
 
     /// Submit a raw message to the given envelope.
@@ -81,7 +89,12 @@ impl Sender {
         let to = recipients.iter().map(|r| addr(r)).collect::<Result<Vec<_>, _>>()?;
         let envelope = Envelope::new(Some(addr(from)?), to).map_err(|e| SendError::Permanent(e.to_string()))?;
         self.transport.send_raw(&envelope, raw).await.map(|_| ()).map_err(|e| {
-            if e.is_permanent() || e.is_client() {
+            // Google explains a refused token in a challenge, which lettre
+            // reports as a client error. Nothing else is one here.
+            let auth = e.is_client() || e.status().is_some_and(|c| matches!(c.to_string().as_str(), "534" | "535"));
+            if self.oauth && auth {
+                SendError::TokenRefused(e.to_string())
+            } else if e.is_permanent() || e.is_client() {
                 SendError::Permanent(e.to_string())
             } else {
                 SendError::Transient(e.to_string())

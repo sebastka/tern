@@ -17,6 +17,7 @@ mod groups;
 mod hub;
 mod logging;
 mod notify;
+mod oauth;
 pub mod render;
 mod search;
 mod sort;
@@ -129,6 +130,9 @@ struct Inner {
     cache: Mutex<cache::RenderCache>,
     current: Mutex<Option<MessageKey>>,
     remote_allowed: Mutex<HashSet<MessageKey>>,
+    /// Subjects learnt by decrypting, by blob. Like all decrypted content,
+    /// only in memory.
+    subjects: Mutex<HashMap<String, String>>,
     drafts: Mutex<HashMap<String, OpenDraft>>,
 }
 
@@ -205,6 +209,7 @@ impl App {
             cache: Mutex::new(cache::RenderCache::default()),
             current: Mutex::new(None),
             remote_allowed: Mutex::new(HashSet::new()),
+            subjects: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
         });
         runtime.spawn(ticker(Arc::downgrade(&inner)));
@@ -388,6 +393,16 @@ impl App {
         self.inner.global.read().unwrap_or_else(|p| p.into_inner()).ui.threaded
     }
 
+    /// `[ui] layout`: the message to the right of the list instead of below.
+    pub fn wide_layout(&self) -> bool {
+        self.inner.global_config().ui.layout == tern_config::WindowLayout::Wide
+    }
+
+    /// `[ui] dark_html`: darken HTML mail while the desktop is dark.
+    pub fn dark_html(&self) -> bool {
+        self.inner.global_config().ui.dark_html
+    }
+
     /// Message list columns and sort order (`[ui.message_list]`). Re-read
     /// on `Event::ConfigChanged`.
     pub fn list_layout(&self) -> ListLayout {
@@ -460,6 +475,7 @@ impl App {
         };
         let Some(acc) = self.inner.account(&account) else { return Vec::new() };
         let folders = acc.store.folder_names().unwrap_or_default();
+        let decrypted = lock(&self.inner.subjects);
         window
             .iter()
             .filter_map(|r| {
@@ -473,7 +489,7 @@ impl App {
                     date: e.date,
                     from: e.from.first().map(|a| a.short().to_owned()).unwrap_or_default(),
                     to: e.to.first().map(|a| a.short().to_owned()).unwrap_or_default(),
-                    subject: e.subject.clone(),
+                    subject: m.blob.as_ref().and_then(|b| decrypted.get(b)).unwrap_or(&e.subject).clone(),
                     unread: !m.flags.contains(Flags::SEEN),
                     flagged: m.flags.contains(Flags::FLAGGED),
                     answered: m.flags.contains(Flags::ANSWERED),
@@ -622,6 +638,31 @@ impl App {
         }
     }
 
+    /// Sign in to an account that uses OAuth 2.0: `Event::OpenUrl` gives the
+    /// address for the browser. The account syncs once the user is done.
+    pub fn sign_in(&self, account: &str) {
+        let Some(acc) = self.inner.account(account) else { return };
+        let Some(oauth) = acc.oauth.clone() else { return };
+        let hub = self.inner.hub.clone();
+        let result_hub = hub.clone();
+        oauth.sign_in(
+            &self.inner.rt,
+            move |url| hub.emit(Event::OpenUrl { url }),
+            move |result| match result {
+                Ok(not_kept) => {
+                    acc.request(Request::Sync);
+                    if let Some(e) = not_kept {
+                        result_hub.error(format!(
+                            "{}: signed in, but only until Tern closes. The keyring didn't take the sign-in: {e}",
+                            acc.config.config.name
+                        ));
+                    }
+                }
+                Err(e) => result_hub.error(format!("{}: signing in failed: {e}", acc.config.config.name)),
+            },
+        );
+    }
+
     // -------------------------------------------------------------- compose
 
     /// Prepare a reply/forward; the draft arrives as `Event::ComposeReady`.
@@ -761,6 +802,7 @@ impl App {
         drop(state);
         *lock(&self.inner.list) = ListState::default();
         lock(&self.inner.cache).clear();
+        lock(&self.inner.subjects).clear();
         // Autosaves may still be running: without the revisions, an outdated
         // one would replace a newer one or bring back a closed draft.
         for o in lock(&self.inner.drafts).values_mut() {
@@ -824,7 +866,7 @@ impl Inner {
                 if let Some(existing) = keep.iter().find(|k| k.id == a.id && k.config == *a) {
                     return Some(existing.clone());
                 }
-                match account::start(&data, &index, a.clone(), &profile.config, self.hub.clone(), &self.rt) {
+                match account::start(&data, &index, a.clone(), profile, self.hub.clone(), &self.rt) {
                     Ok(rt) => Some(rt),
                     Err(e) => {
                         self.hub.error(format!("{}: cannot open local store: {e}", a.config.name));
@@ -1100,6 +1142,12 @@ impl Inner {
         let opts =
             RenderOptions { gpg: &gpg, allow_remote, url_base: format!("{URL_SCHEME}:/{}/{}", key.account, key.id) };
         let r = Arc::new(render::render(&raw, &opts).await);
+        if let Some(blob) = m.blob.filter(|_| r.subject_decrypted)
+            && lock(&self.subjects).insert(blob, r.subject.clone()).as_ref() != Some(&r.subject)
+        {
+            // The message list can show it now.
+            self.hub.folder_dirty(&key.account, m.folder_id);
+        }
         let limit = self.global_config().memory.message_cache_mb as usize * 1024 * 1024;
         let current = lock(&self.current).clone();
         let mut cache = lock(&self.cache);
@@ -1393,7 +1441,8 @@ impl Inner {
         // Not inside the block above: `account()` takes the profile lock too.
         let acc = self.account(account).ok_or("account not running")?;
         let encrypts = pgp.as_ref().is_some_and(|p| p.encrypt_when_possible);
-        Ok(Identity { acc, from, pgp_key: pgp.map(|p| p.key), encrypts })
+        let encrypt_subject = pgp.as_ref().is_none_or(|p| p.encrypt_subject);
+        Ok(Identity { acc, from, pgp_key: pgp.map(|p| p.key), encrypts, encrypt_subject })
     }
 
     /// The message a draft forwards, unless it is attached already.
@@ -1508,6 +1557,9 @@ impl Inner {
         let forwarded = self.forwarded(&draft)?;
         let held = self.held(&draft.id);
         let raw = drafts::build(&draft, &who.from, &self.gpg(), &held, forwarded, key).await?;
+        if key.is_some() {
+            lock(&self.subjects).insert(tern_core::blobs::hash(&raw), draft.subject.clone());
+        }
         let acc = &who.acc;
         let (folder, id) = acc
             .drafts_folder()
@@ -1650,15 +1702,20 @@ impl Inner {
     }
 
     async fn send(&self, draft: Draft) -> Result<(), String> {
-        let Identity { acc, from, pgp_key: key, .. } = self.identity(&draft.account)?;
+        let Identity { acc, from, pgp_key: key, encrypt_subject, .. } = self.identity(&draft.account)?;
         let forwarded = self.forwarded(&draft)?.map(|f| f.raw);
         let gpg = self.gpg();
-        let sender = compose::Sender { from, pgp_key: key.as_deref() };
+        let sender = compose::Sender { from, pgp_key: key.as_deref(), encrypt_subject };
         let built = compose::build(&draft, &sender, &gpg, &self.held(&draft.id), forwarded).await?;
+        if built.subject_hidden {
+            // The copy in Sent has the same bytes.
+            lock(&self.subjects).insert(tern_core::blobs::hash(&built.raw), draft.subject.clone());
+        }
         let meta = tern_smtp::OutboxMeta {
             from: built.from,
             recipients: built.recipients,
-            subject: built.subject,
+            // Stored in clear.
+            subject: if built.subject_hidden { "encrypted message".into() } else { draft.subject.clone() },
             queued_at: time::now_unix(),
             attempts: 0,
             last_error: None,
@@ -1690,6 +1747,7 @@ struct Identity {
     pgp_key: Option<String>,
     /// `encrypt_when_possible`
     encrypts: bool,
+    encrypt_subject: bool,
 }
 
 /// Marked as a draft, or in the Drafts folder (not every client sets the flag).

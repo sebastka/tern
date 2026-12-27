@@ -31,6 +31,7 @@
 #include <QImageReader>
 #include <QScrollArea>
 #include <QStandardPaths>
+#include <QStyleHints>
 #include <QTextBrowser>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -64,7 +65,7 @@ void openExternally(const QUrl &url)
     QDBusMessage call = QDBusMessage::createMethodCall(
         QStringLiteral("org.freedesktop.portal.Desktop"), QStringLiteral("/org/freedesktop/portal/desktop"),
         QStringLiteral("org.freedesktop.portal.OpenURI"), QStringLiteral("OpenURI"));
-    call << QString() << url.toString() << QVariantMap{};
+    call << QString() << QString::fromLatin1(url.toEncoded()) << QVariantMap{};
     auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(call, 5000));
     QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [url](QDBusPendingCallWatcher *w) {
         if (w->isError())
@@ -172,6 +173,8 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     s->setAttribute(QWebEngineSettings::WebGLEnabled, false);
     s->setAttribute(QWebEngineSettings::WebRTCPublicInterfacesOnly, true);
     s->setAttribute(QWebEngineSettings::ErrorPageEnabled, false);
+    applyColorScheme();
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, &MessageView::applyColorScheme);
 
     m_page = new MessagePage(m_profile, this);
     connect(m_page, &MessagePage::mailtoClicked, this, &MessageView::mailtoClicked);
@@ -335,6 +338,14 @@ void MessageView::scrollPage(bool down, const std::function<void()> &atEnd)
                               if (guard && atEnd && guard->m_key == key && !scrolled.toBool())
                                   atEnd();
                           });
+}
+
+void MessageView::applyColorScheme()
+{
+    // Our plain-text document has dark colors of its own; Chromium leaves
+    // such pages alone.
+    const bool dark = QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+    m_profile->settings()->setAttribute(QWebEngineSettings::ForceDarkMode, dark && core().dark_html());
 }
 
 void MessageView::clear()

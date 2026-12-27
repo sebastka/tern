@@ -320,10 +320,11 @@ pub struct Headers {
     pub extra: Vec<(String, String)>,
 }
 
-/// A complete RFC 5322 message: top-level headers followed by the content
-/// entity (whose own Content-* headers become the message's). Bcc is never
-/// written, unless given in `extra`.
-pub fn message(h: &Headers, content: &[u8]) -> Vec<u8> {
+/// What servers see instead of an encrypted subject (RFC 9788).
+pub const HIDDEN_SUBJECT: &str = "[...]";
+
+/// The fields that describe the message, without `extra`.
+fn field_lines(h: &Headers) -> Vec<String> {
     let mut lines = vec![format!("Date: {}", h.date), format!("From: {}", format_address(&h.from))];
     if !h.to.is_empty() {
         lines.push(format!("To: {}", format_address_list(&h.to)));
@@ -340,6 +341,36 @@ pub fn message(h: &Headers, content: &[u8]) -> Vec<u8> {
         let refs: Vec<String> = h.references.iter().map(|r| format!("<{r}>")).collect();
         lines.push(format!("References: {}", refs.join(&format!("{CRLF} "))));
     }
+    lines
+}
+
+/// Header protection for a content entity that will be encrypted (RFC 9788):
+/// the header fields go inside, and the message outside gets
+/// [`HIDDEN_SUBJECT`] through the returned headers. `protected-headers` is the
+/// older form of the same idea that other clients look for.
+pub fn protect_headers(h: &Headers, content: &[u8]) -> (Headers, Vec<u8>) {
+    let outer = Headers { subject: HIDDEN_SUBJECT.into(), ..h.clone() };
+    let mut lines = field_lines(h);
+    lines.extend(field_lines(&outer).iter().map(|l| format!("HP-Outer: {l}")));
+    let mut out = lines.join(CRLF).into_bytes();
+    out.extend_from_slice(CRLF.as_bytes());
+    // Our entities start with Content-Type; its parameters end where the
+    // next field begins (a line that isn't a continuation).
+    debug_assert!(content.starts_with(b"Content-Type: "));
+    let end = (0..content.len())
+        .find(|&i| content[i..].starts_with(b"\r\n") && !matches!(content.get(i + 2), Some(b' ' | b'\t')))
+        .unwrap_or(content.len());
+    out.extend_from_slice(&content[..end]);
+    out.extend_from_slice(format!(";{CRLF} hp=\"cipher\"; protected-headers=\"v1\"").as_bytes());
+    out.extend_from_slice(&content[end..]);
+    (outer, out)
+}
+
+/// A complete RFC 5322 message: top-level headers followed by the content
+/// entity (whose own Content-* headers become the message's). Bcc is never
+/// written, unless given in `extra`.
+pub fn message(h: &Headers, content: &[u8]) -> Vec<u8> {
+    let mut lines = field_lines(h);
     lines.extend(h.extra.iter().map(|(name, value)| format!("{name}: {value}")));
     lines.push("MIME-Version: 1.0".into());
     lines.push(format!("User-Agent: Tern/{}", env!("CARGO_PKG_VERSION")));
@@ -404,6 +435,29 @@ mod tests {
         assert!(m.body_text(0).unwrap().contains("**Grüße**"));
         assert!(m.body_html(0).unwrap().contains("<b>long"));
         assert_eq!(m.attachment_count(), 1);
+    }
+
+    #[test]
+    fn protected_headers() {
+        let h = Headers {
+            from: Address { name: None, email: "a@example.org".into() },
+            to: vec![Address { name: None, email: "b@example.org".into() }; 4],
+            subject: "Geheime Pläne".into(),
+            message_id: "m@example.org".into(),
+            ..Default::default()
+        };
+        let att = Attachment { filename: "a.txt".into(), content_type: "text/plain".into(), data: b"x".to_vec() };
+        for content in [body_entity("hello", &[]), body_entity("hello", &[att])] {
+            let (outer, inner) = protect_headers(&h, &content);
+            assert_eq!(outer.subject, HIDDEN_SUBJECT);
+            let m = mail_parser::MessageParser::default().parse(&inner).unwrap();
+            assert_eq!(m.subject(), Some("Geheime Pläne"));
+            assert_eq!(m.body_text(0).unwrap().trim_end(), "hello");
+            use mail_parser::MimeHeaders;
+            assert_eq!(m.content_type().unwrap().attribute("hp"), Some("cipher"));
+            let text = String::from_utf8(inner).unwrap();
+            assert!(text.contains("\r\nHP-Outer: Subject: [...]\r\n"), "{text}");
+        }
     }
 
     #[test]

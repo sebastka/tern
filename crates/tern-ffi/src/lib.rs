@@ -95,6 +95,7 @@ mod ffi {
         Online,
         Offline,
         Error,
+        SignIn,
     }
 
     #[repr(u8)]
@@ -284,6 +285,8 @@ mod ffi {
         fn prefer_plain_text(self: &App) -> bool;
         fn threaded_by_default(self: &App) -> bool;
         fn list_layout(self: &App) -> ListLayout;
+        fn wide_layout(self: &App) -> bool;
+        fn dark_html(self: &App) -> bool;
 
         fn folder_tree(self: &App) -> Vec<FolderNode>;
         fn open_list(
@@ -314,6 +317,8 @@ mod ffi {
         fn delete_messages(self: &App, keys: &[MessageKey]);
         fn archive_messages(self: &App, keys: &[MessageKey]);
         fn sync_now(self: &App);
+        /// The address for the browser arrives through `open_url`.
+        fn sign_in(self: &App, account: &str);
 
         fn prepare_reply(self: &App, key: &MessageKey, mode: ReplyMode);
         fn new_draft(self: &App, account: &str) -> Draft;
@@ -344,6 +349,8 @@ mod ffi {
         fn draft_saved(self: &EventSink, request: u64, error: String, message: MessageKey);
         fn send_result(self: &EventSink, ok: bool, text: String);
         fn error(self: &EventSink, text: String);
+        /// Open this address in the user's browser.
+        fn open_url(self: &EventSink, url: String);
         fn raise_window(self: &EventSink, activation_token: String);
         fn compose_mailto(self: &EventSink, url: String, activation_token: String);
         /// A sender picture was found for `email` (PNG/JPEG/GIF).
@@ -518,6 +525,7 @@ fn deliver(sink: &EventSink, e: app::Event) {
                 app::AccountState::Online => AccountState::Online,
                 app::AccountState::Offline => AccountState::Offline,
                 app::AccountState::Error => AccountState::Error,
+                app::AccountState::SignIn => AccountState::SignIn,
             };
             sink.account_status(account, s.repr, text)
         }
@@ -527,6 +535,7 @@ fn deliver(sink: &EventSink, e: app::Event) {
         app::Event::DraftSaved { request, error, message } => sink.draft_saved(request, error, opt_key_out(message)),
         app::Event::SendResult { ok, text } => sink.send_result(ok, text),
         app::Event::Error { text } => sink.error(text),
+        app::Event::OpenUrl { url } => sink.open_url(url),
         app::Event::RaiseWindow { activation_token } => sink.raise_window(activation_token),
         app::Event::ComposeMailto { url, activation_token } => sink.compose_mailto(url, activation_token),
         app::Event::AvatarReady { email, image } => sink.avatar_ready(email, image),
@@ -615,6 +624,14 @@ impl App {
 
     fn threaded_by_default(&self) -> bool {
         self.0.threaded_by_default()
+    }
+
+    fn wide_layout(&self) -> bool {
+        self.0.wide_layout()
+    }
+
+    fn dark_html(&self) -> bool {
+        self.0.dark_html()
     }
 
     fn list_layout(&self) -> ListLayout {
@@ -797,6 +814,10 @@ impl App {
 
     fn sync_now(&self) {
         self.0.sync_now();
+    }
+
+    fn sign_in(&self, account: &str) {
+        self.0.sign_in(account);
     }
 
     fn prepare_reply(&self, key: &MessageKey, mode: ReplyMode) {

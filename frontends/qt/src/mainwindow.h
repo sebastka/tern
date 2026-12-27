@@ -6,6 +6,7 @@
 
 #include <QHash>
 #include <QMainWindow>
+#include <QMap>
 
 class QLabel;
 class QLineEdit;
@@ -42,7 +43,7 @@ private:
     void saveState();
     // Columns and sort indicator from the config; true if anything changed.
     bool applyListLayout();
-    void saveListHeader();
+    void saveListLayout();
 
     void refreshFolders();
     void folderSelected();
@@ -98,8 +99,11 @@ private:
     QLabel *m_status = nullptr;
     QProgressBar *m_progress = nullptr;
     QToolButton *m_issuesButton = nullptr;
+    QToolButton *m_signInButton = nullptr;
     QStringList m_issues;
     QHash<QString, QString> m_accountStatus;
+    // Accounts that wait for the user to sign in: id → name.
+    QMap<QString, QString> m_signIn;
 
     FolderId m_folder;
     bool m_threaded = true;
@@ -110,6 +114,8 @@ private:
     // Message to select once the list of its folder is open (notification).
     Key m_pendingShow;
     bool m_layoutApplied = false;
+    // `[ui] layout`: the message beside the list.
+    bool m_wide = false;
     ffi::ListColumn m_sortBy = ffi::ListColumn::Date;
     Qt::SortOrder m_sortOrder = Qt::DescendingOrder;
 

@@ -27,6 +27,7 @@ async fn send_through_mailpit() {
         security: Security::Plaintext,
         username: "u".into(),
         password: "p".into(),
+        oauth: false,
     })
     .unwrap();
 

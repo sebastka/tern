@@ -193,9 +193,11 @@ pub struct RemoteFolder {
     pub delimiter: Option<String>,
     pub role: Option<FolderRole>,
     pub selectable: bool,
+    /// The folder's state, if the server sent it along (IMAP LIST-STATUS).
+    pub status: Option<FolderStatus>,
 }
 
-/// Status after selecting a folder.
+/// A folder's state on the server.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderStatus {
     pub uidvalidity: u32,

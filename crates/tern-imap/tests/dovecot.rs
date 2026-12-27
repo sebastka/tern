@@ -12,7 +12,7 @@ use tern_core::blobs::BlobStore;
 use tern_core::store::Store;
 use tern_core::sync::{SyncContext, SyncEvent};
 use tern_core::*;
-use tern_imap::{ImapBackend, ImapSettings, Security};
+use tern_imap::{Credentials, ImapBackend, ImapSettings, Security};
 
 fn settings(user: &str) -> Option<ImapSettings> {
     let addr = std::env::var("TERN_TEST_IMAP").ok()?;
@@ -22,7 +22,8 @@ fn settings(user: &str) -> Option<ImapSettings> {
         port: port.parse().ok()?,
         security: Security::Plaintext,
         username: format!("{user}-{}", std::process::id()),
-        password: "pass".into(),
+        credentials: Credentials::Password("pass".into()),
+        compress: true,
     })
 }
 
@@ -137,10 +138,38 @@ async fn idle_wakes_on_new_mail() {
     assert_eq!(idler.uids("INBOX").await.unwrap(), vec![1]);
 }
 
+/// The folder list brings the state of every folder, whatever its name, and it
+/// is the same as after opening the folder.
+#[tokio::test]
+async fn list_brings_folder_states() {
+    let Some(s) = settings("status") else { return };
+    for compress in [true, false] {
+        let mut b = ImapBackend::new(ImapSettings { compress, ..s.clone() });
+        let names = ["INBOX", "Entwürfe & \"mehr\"", "Lists/Rust"];
+        for name in &names[1..] {
+            let _ = b.create_folder(name).await;
+        }
+        // Large enough to need more than one compressed block.
+        let big = msg("big", "big@t", "").into_iter().chain("Zeile 1234\r\n".repeat(50_000).into_bytes());
+        let big: Vec<u8> = big.collect();
+        let uid = b.append(names[1], Flags::SEEN, &big).await.unwrap().unwrap();
+        let folders = b.list_folders().await.unwrap();
+        for name in names {
+            let f = folders.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name}: {folders:?}"));
+            let listed = f.status.clone().expect("state");
+            assert!(listed.highestmodseq.is_some());
+            assert_eq!(listed, b.select(name).await.unwrap(), "{name}");
+        }
+        b.select(names[1]).await.unwrap();
+        let bodies = b.fetch_bodies(names[1], &[uid]).await.unwrap();
+        assert_eq!(bodies[0].1, big);
+    }
+}
+
 #[tokio::test]
 async fn wrong_password_is_auth_error() {
     let Some(mut s) = settings("auth") else { return };
-    s.password = "wrong".into();
+    s.credentials = Credentials::Password("wrong".into());
     let err = ImapBackend::new(s).connect().await.unwrap_err();
     assert!(matches!(err, BackendError::Auth(_)), "{err:?}");
 }

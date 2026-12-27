@@ -31,8 +31,11 @@ fn keyring() -> Option<(tempfile::TempDir, Gpg, String)> {
 }
 
 async fn roundtrip(gpg: &Gpg, key: &str, sign: bool, encrypt: bool) -> tern_app::render::Rendered {
-    let sender =
-        Sender { from: Address { name: Some("Me".into()), email: "me@example.org".into() }, pgp_key: Some(key) };
+    let sender = Sender {
+        from: Address { name: Some("Me".into()), email: "me@example.org".into() },
+        pgp_key: Some(key),
+        encrypt_subject: true,
+    };
     let draft = Draft {
         to: "me@example.org".into(),
         subject: "Secret plans".into(),
@@ -45,6 +48,7 @@ async fn roundtrip(gpg: &Gpg, key: &str, sign: bool, encrypt: bool) -> tern_app:
     let raw = String::from_utf8(built.raw.clone()).unwrap();
     if encrypt {
         assert!(raw.contains("multipart/encrypted") && !raw.contains("plan is ready"));
+        assert!(raw.contains("Subject: [...]") && !raw.contains("Secret plans") && built.subject_hidden);
     } else if sign {
         assert!(raw.contains("multipart/signed"));
     }
@@ -62,8 +66,11 @@ async fn sign_encrypt_render() {
     assert!(r.text.contains("From here on"), "{}", r.text);
     assert!(!r.encrypted);
 
+    assert!(r.subject == "Secret plans" && !r.subject_decrypted);
+
     let r = roundtrip(&gpg, &fpr, false, true).await;
     assert!(r.encrypted && !r.decryption_failed);
+    assert!(r.subject == "Secret plans" && r.subject_decrypted);
     assert_eq!(r.signature, SignatureState::None);
     assert!(r.text.contains("plan is ready"));
 
@@ -72,7 +79,11 @@ async fn sign_encrypt_render() {
     assert_eq!(r.signature, SignatureState::Good, "{}", r.signature_text);
 
     // Tampering with a signed message is detected.
-    let sender = Sender { from: Address { name: None, email: "me@example.org".into() }, pgp_key: Some(&fpr) };
+    let sender = Sender {
+        from: Address { name: None, email: "me@example.org".into() },
+        pgp_key: Some(&fpr),
+        encrypt_subject: true,
+    };
     let draft = Draft {
         to: "me@example.org".into(),
         subject: "s".into(),
@@ -86,6 +97,47 @@ async fn sign_encrypt_render() {
     let r = render(tampered.as_bytes(), &opts).await;
     assert_eq!(r.signature, SignatureState::Bad, "{}", r.signature_text);
 
+    let _ = Command::new("gpgconf").arg("--homedir").arg(home.path()).args(["--kill", "all"]).output();
+}
+
+/// The subject stays outside if the user wants that, except for replies to
+/// encrypted mail. A subject inside counts only if marked as protected, and
+/// only in an encrypted message.
+#[tokio::test]
+async fn subject_protection() {
+    let Some((home, gpg, fpr)) = keyring() else { return };
+    let sender = Sender {
+        from: Address { name: None, email: "me@example.org".into() },
+        pgp_key: Some(&fpr),
+        encrypt_subject: false,
+    };
+    let mut draft = Draft {
+        to: "me@example.org".into(),
+        subject: "Secret plans".into(),
+        body: "text".into(),
+        encrypt: true,
+        ..Default::default()
+    };
+    let built = compose::build(&draft, &sender, &gpg, &Default::default(), None).await.unwrap();
+    assert!(!built.subject_hidden && String::from_utf8(built.raw).unwrap().contains("Subject: Secret plans"));
+    draft.encryption_required = true;
+    let built = compose::build(&draft, &sender, &gpg, &Default::default(), None).await.unwrap();
+    assert!(built.subject_hidden && !String::from_utf8(built.raw).unwrap().contains("Secret plans"));
+
+    let opts = RenderOptions { gpg: &gpg, allow_remote: false, url_base: "tern-msg:/a/1".into() };
+    let fields = "From: a@example.org\r\nSubject: outside\r\nMIME-Version: 1.0\r\n";
+    for (params, expected) in [("; hp=\"cipher\"", "inside"), ("; protected-headers=v1", "inside"), ("", "outside")] {
+        let content = format!("Subject: inside\r\nContent-Type: text/plain{params}\r\n\r\nx\r\n");
+        let armored = gpg.encrypt(content.as_bytes(), &[], &[], None, Some(&fpr)).await.unwrap();
+        let mut raw = fields.as_bytes().to_vec();
+        raw.extend(tern_smtp::mime::encrypted_entity(&armored));
+        assert_eq!(render(&raw, &opts).await.subject, expected, "{params}");
+        // Not encrypted: anybody could have changed it on the way.
+        let sig = gpg.sign_detached(content.as_bytes(), &fpr).await.unwrap();
+        let mut raw = fields.as_bytes().to_vec();
+        raw.extend(tern_smtp::mime::signed_entity(content.as_bytes(), &sig));
+        assert_eq!(render(&raw, &opts).await.subject, "outside", "{params}");
+    }
     let _ = Command::new("gpgconf").arg("--homedir").arg(home.path()).args(["--kill", "all"]).output();
 }
 
@@ -103,7 +155,8 @@ async fn encrypted_draft_roundtrip() {
         ..Default::default()
     };
     let raw = drafts::build(&draft, &from, &gpg, &Default::default(), None, Some(&fpr)).await.unwrap();
-    assert!(!String::from_utf8(raw.clone()).unwrap().contains("plan is ready"));
+    let text = String::from_utf8(raw.clone()).unwrap();
+    assert!(!text.contains("plan is ready") && !text.contains("Secret plans"));
     let opened = drafts::open(&raw, &gpg).await.unwrap();
     assert!(opened.was_encrypted);
     assert_eq!(opened.draft, draft);
@@ -212,6 +265,7 @@ async fn recipient_with_own_keyring_can_decrypt() {
         let sender = Sender {
             from: Address { name: Some("Alice".into()), email: alice.email.clone() },
             pgp_key: Some(&alice.fpr),
+            encrypt_subject: true,
         };
         let draft = Draft {
             to: format!("Bob <{}>", bob.email),

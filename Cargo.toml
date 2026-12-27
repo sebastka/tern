@@ -22,7 +22,7 @@ tern-app = { path = "crates/tern-app" }
 
 ammonia = "4"
 anyhow = "1"
-async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio", "compress"] }
 async-trait = "0.1"
 base64 = "0.23"
 blake3 = "1"

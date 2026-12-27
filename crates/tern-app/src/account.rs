@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tern_config::{Account, ProfileConfig, TlsMode};
+use tern_config::{Account, Profile, TlsMode};
 use tern_core::backend::{BackendError, MailBackend, WaitOutcome};
 use tern_core::blobs::BlobStore;
 use tern_core::store::Store;
 use tern_core::sync::{SyncContext, SyncEvent, SyncPhase};
 use tern_core::{Flags, Folder, FolderRole, MessageId, ops};
-use tern_imap::{ImapBackend, ImapSettings, Security};
+use tern_imap::{Credentials, ImapBackend, ImapSettings, Security, TokenSource};
 use tern_smtp::{Outbox, SendError};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -28,6 +28,7 @@ use tracing::{info, warn};
 
 use crate::drafts::Autosaves;
 use crate::hub::Hub;
+use crate::oauth::{OAuth, Source};
 use crate::search::BodyIndex;
 use crate::types::{AccountState, MessageKey};
 
@@ -52,6 +53,8 @@ pub struct AccountRt {
     pub blobs: Arc<BlobStore>,
     pub outbox: Outbox,
     pub autosaves: Autosaves,
+    /// For accounts with `[oauth2]`.
+    pub oauth: Option<Arc<OAuth>>,
     /// Full-text index; `None` if it can't be opened (only headers are searched).
     pub index: Option<BodyIndex>,
     /// The store changed: update `index`.
@@ -124,6 +127,9 @@ impl AccountRt {
     /// Stop all background tasks (connections are dropped).
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        if let Some(o) = &self.oauth {
+            o.cancel();
+        }
         for t in self.tasks.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
             t.abort();
         }
@@ -143,13 +149,13 @@ pub fn start(
     data_dir: &Path,
     index_dir: &Path,
     account: Account,
-    profile: &ProfileConfig,
+    profile: &Profile,
     hub: Arc<Hub>,
     rt: &tokio::runtime::Handle,
 ) -> tern_core::Result<Arc<AccountRt>> {
     let dir = data_dir.join(&account.id);
     let store = Arc::new(Store::open(&dir.join("store.sqlite"))?);
-    let compression = profile.store.compress.then_some(profile.store.compression_level);
+    let compression = profile.config.store.compress.then_some(profile.config.store.compression_level);
     let blobs = Arc::new(BlobStore::open(dir.join("blobs"), compression)?);
     let outbox = Outbox::open(dir.join("outbox"))?;
     let autosaves = Autosaves::open(dir.join("drafts"))?;
@@ -159,6 +165,7 @@ pub fn start(
     let (tx, rx) = mpsc::unbounded_channel();
     let acc = Arc::new(AccountRt {
         id: account.id.clone(),
+        oauth: OAuth::new(&account, &profile.name),
         config: account,
         store,
         blobs,
@@ -339,7 +346,7 @@ impl Worker {
                 }
                 Err(Failure::NeedsUser(m)) => {
                     warn!(account = %self.acc.id, "{m}");
-                    self.status(AccountState::Error, m);
+                    self.status(if self.acc.oauth.is_some() { AccountState::SignIn } else { AccountState::Error }, m);
                     self.imap_password = None;
                     self.smtp_password = None;
                     backend = None;
@@ -356,41 +363,59 @@ impl Worker {
 
     async fn imap_settings(&mut self) -> Result<ImapSettings, Failure> {
         let c = &self.acc.config.config.imap;
-        if self.imap_password.is_none() {
-            let pw = tern_config::secrets::resolve(&c.password)
-                .await
-                .map_err(|e| Failure::NeedsUser(format!("IMAP password: {e}")))?;
-            self.imap_password = Some(pw);
-        }
+        let credentials = match (&c.password, &self.acc.oauth) {
+            (None, Some(oauth)) => Credentials::OAuth(Arc::new(Source(oauth.clone()))),
+            (None, None) => return Err(Failure::NeedsUser("no IMAP password configured".into())),
+            (Some(source), _) => {
+                let pw = match &self.imap_password {
+                    Some(pw) => pw.clone(),
+                    None => tern_config::secrets::resolve(source)
+                        .await
+                        .map_err(|e| Failure::NeedsUser(format!("IMAP password: {e}")))?,
+                };
+                self.imap_password = Some(pw.clone());
+                Credentials::Password(pw)
+            }
+        };
         Ok(ImapSettings {
             host: c.host.clone(),
             port: c.effective_port(),
             security: security(c.tls).0,
             username: c.username.clone(),
-            password: self.imap_password.clone().unwrap_or_default(),
+            credentials,
+            compress: true,
         })
     }
 
-    async fn smtp_settings(&mut self) -> Result<tern_smtp::SmtpSettings, Failure> {
+    /// `rejected`: the access token the server just refused.
+    async fn smtp_settings(&mut self, rejected: Option<&str>) -> Result<tern_smtp::SmtpSettings, Failure> {
         let c = &self.acc.config.config.smtp;
+        let settings = |password: String, oauth: bool| tern_smtp::SmtpSettings {
+            host: c.host.clone(),
+            port: c.effective_port(),
+            security: security(c.tls).1,
+            username: c.username.clone(),
+            password,
+            oauth,
+        };
+        let Some(source) = &c.password else {
+            let Some(oauth) = &self.acc.oauth else {
+                return Err(Failure::NeedsUser("no SMTP password configured".into()));
+            };
+            return Ok(settings(Source(oauth.clone()).token(rejected).await?, true));
+        };
         if self.smtp_password.is_none() {
             // Same source as IMAP: don't ask twice.
             let pw = if c.password == self.acc.config.config.imap.password && self.imap_password.is_some() {
                 self.imap_password.clone().unwrap_or_default()
             } else {
-                tern_config::secrets::resolve(&c.password)
+                tern_config::secrets::resolve(source)
                     .await
                     .map_err(|e| Failure::NeedsUser(format!("SMTP password: {e}")))?
             };
             self.smtp_password = Some(pw);
         }
-        Ok(tern_smtp::SmtpSettings {
-            host: c.host.clone(),
-            port: c.effective_port(),
-            security: security(c.tls).1,
-            username: c.username.clone(),
-            password: self.smtp_password.clone().unwrap_or_default(),
-        })
+        Ok(settings(self.smtp_password.clone().unwrap_or_default(), false))
     }
 
     fn events(&self) -> impl Fn(SyncEvent) + Send + Sync + use<> {
@@ -498,9 +523,14 @@ impl Worker {
         let store = self.acc.store.clone();
         let blobs = self.acc.blobs.clone();
         let ctx = SyncContext { store: &store, blobs: &blobs, events: &events, exclude: &exclude };
-        ctx.sync_folder_list(b).await?;
+        let states = ctx.sync_folder_list(b).await?;
         let folders = ctx.sync_order()?;
         for f in &folders {
+            if let Some(s) = states.get(&f.name)
+                && ctx.is_current(f, s)?
+            {
+                continue;
+            }
             ctx.sync_folder(b, f).await?;
             self.interleave(b).await?;
         }
@@ -557,20 +587,14 @@ impl Worker {
         if items.is_empty() {
             return;
         }
-        let settings = match self.smtp_settings().await {
+        let (mut sender, token) = match self.sender(None).await {
             Ok(s) => s,
-            Err(Failure::NeedsUser(m) | Failure::Offline(m) | Failure::Other(m)) => {
+            Err(m) => {
                 self.hub.sent(false, format!("Mail not sent yet: {m}"));
                 return;
             }
         };
-        let sender = match tern_smtp::Sender::new(&settings) {
-            Ok(s) => s,
-            Err(e) => {
-                self.hub.sent(false, format!("Mail not sent yet: {e}"));
-                return;
-            }
-        };
+        let mut token = Some(token);
         for mut item in items {
             let raw = match self.acc.outbox.message(&item.id) {
                 Ok(r) => r,
@@ -579,7 +603,20 @@ impl Worker {
                     continue;
                 }
             };
-            match sender.send(&item.meta.from, &item.meta.recipients, &raw).await {
+            let mut result = sender.send(&item.meta.from, &item.meta.recipients, &raw).await;
+            // Tokens can be revoked before they expire: once more with a new one.
+            if matches!(result, Err(SendError::TokenRefused(_)))
+                && let Some(refused) = token.take()
+            {
+                match self.sender(Some(&refused)).await {
+                    Ok((s, _)) => {
+                        sender = s;
+                        result = sender.send(&item.meta.from, &item.meta.recipients, &raw).await;
+                    }
+                    Err(m) => result = Err(SendError::Transient(m)),
+                }
+            }
+            match result {
                 Ok(()) => {
                     info!(account = %self.acc.id, id = %item.id, "sent");
                     // Remove first: whatever happens below must never cause
@@ -596,7 +633,7 @@ impl Worker {
                     }
                     let _ = self.acc.tx.send(Request::Replay);
                 }
-                Err(SendError::Transient(e)) => {
+                Err(SendError::Transient(e) | SendError::TokenRefused(e)) => {
                     item.meta.attempts += 1;
                     item.meta.last_error = Some(e.clone());
                     let _ = self.acc.outbox.update(&item);
@@ -618,6 +655,14 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// An SMTP sender and the password or token it uses.
+    async fn sender(&mut self, rejected: Option<&str>) -> Result<(tern_smtp::Sender, String), String> {
+        let s = self.smtp_settings(rejected).await.map_err(|f| match f {
+            Failure::NeedsUser(m) | Failure::Offline(m) | Failure::Other(m) => m,
+        })?;
+        Ok((tern_smtp::Sender::new(&s).map_err(|e| e.to_string())?, s.password))
     }
 
     /// Open a message the server rejected in a composer again. False if that
@@ -661,7 +706,8 @@ impl Worker {
     /// Watch INBOX and the folders matching `idle_folders`, as far as they
     /// aren't watched yet.
     async fn start_idle(&mut self) -> Result<(), Failure> {
-        let settings = self.imap_settings().await?;
+        // These connections are silent; compression would only cost memory.
+        let settings = ImapSettings { compress: false, ..self.imap_settings().await? };
         let sync = &self.acc.config.config.sync;
         let mut folders: Vec<Folder> = self.acc.store.folders()?;
         folders.retain(|f| {
@@ -682,6 +728,7 @@ impl Worker {
             let settings = settings.clone();
             let tx = self.acc.tx.clone();
             let account = self.acc.id.clone();
+            let mut sign_ins = self.acc.oauth.as_ref().map(|o| o.sign_ins());
             let handle = self.rt.spawn(async move {
                 let mut b = ImapBackend::new(settings);
                 loop {
@@ -692,7 +739,13 @@ impl Worker {
                             }
                         }
                         Ok(WaitOutcome::Timeout) => {}
-                        Err(BackendError::Auth(_)) => return,
+                        Err(BackendError::Auth(_)) => {
+                            // Go on once the user has signed in again.
+                            let Some(s) = &mut sign_ins else { return };
+                            if s.changed().await.is_err() {
+                                return;
+                            }
+                        }
                         Err(e) => {
                             info!(%account, %folder, "IDLE interrupted: {e}");
                             tokio::time::sleep(Duration::from_secs(60)).await;

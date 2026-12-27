@@ -101,6 +101,7 @@ save_to_sent = true                 # false if the server files sent mail itself
 key = "0xDEADBEEFCAFEBABE"            # 16-digit long key id or 40-digit fingerprint, no spaces
 sign_by_default = false
 encrypt_when_possible = true
+encrypt_subject = true              # default; false leaves the subject of encrypted mail readable
 
 [sync]                              # optional
 poll_interval_secs = 300            # folders without IDLE; at least 30
@@ -142,6 +143,8 @@ Plaintext passwords are not accepted. Use one of these:
   KWallet, oo7…). Give `key=value` attributes as for `secret-tool lookup`,
   or one word `x`, which means `service=tern entry=x`.
 
+Accounts that need a browser sign-in use `[oauth2]` instead, see [Gmail and Microsoft 365](#gmail-and-microsoft-365-oauth2).
+
 `pgp.key` is the account's own key, as a 16-digit long key id
 (`gpg --list-keys --keyid-format long`) or the 40-digit fingerprint, with or
 without `0x`. Short 8-digit ids are refused because they are easy to forge.
@@ -152,6 +155,59 @@ address (a key copied from another account), no encryption subkey, no
 reachable secret key for decrypting (keys on a smartcard count as reachable),
 and no secret signing key when `sign_by_default = true`. Encrypted mail also
 goes to your own key, so you can read your sent copies.
+
+With `encrypt_subject`, the real subject of an encrypted message is inside the encrypted part (RFC 9788), and servers only see `[...]`. So does a recipient whose mail program doesn't know this; Thunderbird does. Sender, recipients and date stay readable: they are needed for delivery. Replies to encrypted mail always protect the subject, whatever the setting. When reading, the message list shows `[...]` until you open the message; the real subject is kept in memory only, so the search doesn't find it.
+
+### Gmail and Microsoft 365 (OAuth2)
+
+An account with `[oauth2]` signs in through your web browser. Leave out both `password` settings:
+
+```toml
+name = "Gmail"
+email = "me@gmail.com"
+
+[imap]
+host = "imap.gmail.com"
+tls = "implicit"
+username = "me@gmail.com"
+
+[smtp]
+host = "smtp.gmail.com"
+tls = "implicit"
+username = "me@gmail.com"
+save_to_sent = false                # Gmail files sent mail itself
+
+[oauth2]
+provider = "google"                 # google | microsoft
+client_id = "….apps.googleusercontent.com"
+client_secret.command = "pass show mail/google-client"   # or client_secret.keyring; Google only
+```
+
+For Microsoft 365, the servers are `outlook.office365.com` (IMAP, `implicit`) and `smtp.office365.com` (SMTP, `starttls`):
+
+```toml
+[oauth2]
+provider = "microsoft"
+client_id = "00000000-0000-0000-0000-000000000000"
+tenant = "example.com"              # optional: your organization's domain or tenant id (default "common")
+```
+
+When an account needs you to sign in, a **Sign In** button appears in the status bar. It opens the provider's page in your browser; when you are done there, Tern goes on by itself. The sign-in is stored in the Secret Service keyring, never in a file. Without a keyring it lasts until Tern closes.
+
+**Client id.** Google and Microsoft only let registered applications sign in, and Tern has no registration of its own. You need to register one (or use one from your organization):
+
+- **Google:** in the [Google Cloud console](https://console.cloud.google.com/), create a project, set up the OAuth consent screen with the scope `https://mail.google.com/`, and create an OAuth client of the type *Desktop app*. While the consent screen's status is "Testing", add yourself as a test user; Google then ends the sign-in after 7 days. An app password (`password.command`) is often simpler for a private Gmail account.
+- **Microsoft:** in the [Entra admin center](https://entra.microsoft.com/), register an application, add the platform *Mobile and desktop applications* with the redirect URI `http://localhost`, and the delegated permissions `IMAP.AccessAsUser.All`, `SMTP.Send` and `offline_access`. Don't create a client secret. Your organization may have to approve the application, and may have turned off IMAP or SMTP.
+
+Other providers work without `provider`, if their servers accept `XOAUTH2`. The redirect address is `http://127.0.0.1:<any port>/`:
+
+```toml
+[oauth2]
+client_id = "tern"
+auth_url = "https://id.example.org/authorize"
+token_url = "https://id.example.org/token"
+scopes = ["mail", "offline_access"]
+```
 
 ### Profile (`profiles/<profile>/profile.toml`, optional)
 
@@ -192,6 +248,8 @@ sent_folder = "Sent"                # default for all profiles (top-level, above
 [ui]
 threaded = true
 prefer_plain_text = false           # open messages that have both in plain text (the Plain text button switches)
+layout = "classic"                  # classic: message below the list | wide: message to the right of it
+dark_html = false                   # darken HTML mail while the desktop uses a dark theme
 
 [ui.message_list]
 # Left to right: flag, subject, from, to, correspondent, date, attachment, size.
@@ -240,6 +298,8 @@ e.g. `.`):
 for `INBOX`, names are case-sensitive, as on the server.
 
 Tern watches at most 10 folders per account with IDLE, INBOX included, because each takes a connection and servers limit those. If `idle_folders` matches more, the rest are polled. Mail downloaded before its folder was excluded stays on disk. An excluded folder with other folders below it still shows as a heading; use `"Lists/*"` to hide those too.
+
+`dark_html` changes the colors of the mail itself, so some messages may look odd. Plain-text messages always follow the desktop's theme.
 
 To be notified everywhere except in a few folders (opt-out):
 
@@ -317,7 +377,7 @@ Tern can open the `mailto:` links you click in a browser or another application.
 
 While you write, Tern keeps a copy on disk every few seconds. If Tern or the computer crashes, the message opens again at the next start. Closing the composer asks whether to save the message; Ctrl+S saves it at any time. Saved drafts go to the account's Drafts folder, with their attachments and Bcc, so you can continue in another mail client. To continue in Tern, press Enter or double-click in the Drafts folder. Sending a draft removes it from there.
 
-Drafts that will be encrypted are never stored in clear. If Encrypt is on, the account has `encrypt_when_possible`, or the message quotes encrypted mail, both copies are encrypted to your own key (`[pgp] key`). As in sent mail, the subject and the recipients stay readable. Without a key, such a message can't be saved as a draft.
+Drafts that will be encrypted are never stored in clear. If Encrypt is on, the account has `encrypt_when_possible`, or the message quotes encrypted mail, both copies are encrypted to your own key (`[pgp] key`). The subject is encrypted too; the recipients stay readable. Without a key, such a message can't be saved as a draft.
 
 ## Where data goes
 

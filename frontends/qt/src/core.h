@@ -50,7 +50,7 @@ inline rust::Slice<const MessageKey> slice(const rust::Vec<MessageKey> &v) { ret
 // The application's event bridge (owned by main()).
 EventBridge *bridge();
 
-enum class AccountState : quint8 { Connecting, Syncing, Online, Offline, Error };
+enum class AccountState : quint8 { Connecting, Syncing, Online, Offline, Error, SignIn };
 
 // Receives core events on Rust threads and re-emits them as Qt signals on
 // the GUI thread (queued). Never touches widgets itself.
@@ -72,6 +72,8 @@ Q_SIGNALS:
     void draftSaved(quint64 request, const QString &error, const tern::Key &message);
     void sendResult(bool ok, const QString &text);
     void error(const QString &text);
+    // Open this address in the user's browser.
+    void openUrl(const QString &url);
     void raiseWindow(const QString &activationToken);
     // A mailto: link was clicked in another application.
     void composeMailto(const QString &url, const QString &activationToken);

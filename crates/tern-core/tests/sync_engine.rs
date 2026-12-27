@@ -25,6 +25,17 @@ struct FakeFolder {
     msgs: BTreeMap<u32, Msg>,
 }
 
+impl FakeFolder {
+    fn status(&self) -> FolderStatus {
+        FolderStatus {
+            uidvalidity: self.uidvalidity,
+            uidnext: Some(self.uidnext),
+            exists: self.msgs.len() as u32,
+            highestmodseq: self.msgs.values().map(|m| m.modseq).max().or(Some(1)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Server {
     folders: BTreeMap<String, FakeFolder>,
@@ -34,6 +45,9 @@ struct Server {
     refuse_append: bool,
     /// APPEND doesn't report the new UID.
     no_uidplus: bool,
+    /// LIST comes with the folders' state.
+    list_status: bool,
+    selects: Vec<String>,
     /// Runs during the next APPEND (the user acting meanwhile).
     during_append: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -80,22 +94,23 @@ impl MailBackend for Fake {
         BackendCaps { condstore: true, uidplus: true, move_: true, ..Default::default() }
     }
     async fn list_folders(&mut self) -> BackendResult<Vec<RemoteFolder>> {
-        Ok(self
-            .srv()?
-            .folders
-            .keys()
-            .map(|n| RemoteFolder { name: n.clone(), delimiter: Some("/".into()), role: None, selectable: true })
+        let s = self.srv()?;
+        Ok(s.folders
+            .iter()
+            .map(|(n, f)| RemoteFolder {
+                name: n.clone(),
+                delimiter: Some("/".into()),
+                role: None,
+                selectable: true,
+                status: s.list_status.then(|| f.status()),
+            })
             .collect())
     }
     async fn select(&mut self, folder: &str) -> BackendResult<FolderStatus> {
-        let s = self.srv()?;
+        let mut s = self.srv()?;
+        s.selects.push(folder.into());
         let f = s.folders.get(folder).ok_or_else(|| BackendError::Refused("no such folder".into()))?;
-        Ok(FolderStatus {
-            uidvalidity: f.uidvalidity,
-            uidnext: Some(f.uidnext),
-            exists: f.msgs.len() as u32,
-            highestmodseq: f.msgs.values().map(|m| m.modseq).max().or(Some(1)),
-        })
+        Ok(f.status())
     }
     async fn uids(&mut self, folder: &str) -> BackendResult<Vec<u32>> {
         Ok(self.srv()?.folders[folder].msgs.keys().copied().collect())
@@ -246,6 +261,38 @@ async fn initial_sync_downloads_everything() {
     let raw = env.blobs.get(m.blob.as_deref().unwrap()).unwrap();
     assert!(raw.ends_with(b"body second\r\n"));
     assert!(env.events.lock().unwrap().contains(&SyncEvent::FolderListChanged));
+}
+
+#[tokio::test]
+async fn unchanged_folders_are_not_selected() {
+    let srv = server();
+    srv.lock().unwrap().list_status = true;
+    let env = Env::new();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    let selects = |srv: &Arc<Mutex<Server>>| std::mem::take(&mut srv.lock().unwrap().selects);
+    assert!(!selects(&srv).is_empty());
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    assert!(selects(&srv).is_empty());
+
+    // Another client reads a message: only MODSEQ tells.
+    {
+        let mut s = srv.lock().unwrap();
+        s.modseq += 1;
+        let ms = s.modseq;
+        let m = s.folders.get_mut("Archive").unwrap().msgs.get_mut(&1).unwrap();
+        m.flags = Flags::SEEN;
+        m.modseq = ms;
+    }
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    assert_eq!(selects(&srv), ["Archive"]);
+    assert_eq!(env.folder("Archive").unread, 0);
+
+    // A removed message, and a folder made anew under the same name.
+    srv.lock().unwrap().folders.get_mut("INBOX").unwrap().msgs.remove(&1);
+    srv.lock().unwrap().folders.get_mut("Archive").unwrap().uidvalidity = 9;
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    assert!(selects(&srv).starts_with(&["INBOX".to_owned(), "Archive".to_owned()]));
+    assert_eq!((env.folder("INBOX").total, env.folder("Archive").uidvalidity), (1, Some(9)));
 }
 
 #[tokio::test]
