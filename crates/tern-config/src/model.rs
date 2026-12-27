@@ -14,6 +14,7 @@ pub struct GlobalConfig {
     pub ask_on_startup: AskOnStartup,
     pub ui: UiConfig,
     pub gpg: GpgConfig,
+    pub gpgsm: GpgsmConfig,
     pub compose: ComposeConfig,
     pub memory: MemoryConfig,
     /// Default Sent folder for all profiles (see `AccountConfig`).
@@ -243,6 +244,23 @@ impl Default for GpgConfig {
     }
 }
 
+/// `[gpgsm]` in tern.toml: S/MIME.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct GpgsmConfig {
+    /// The gpgsm binary, looked up in `$PATH` unless absolute.
+    pub program: String,
+    /// Check whether certificates were revoked. This contacts servers named
+    /// in the certificate, which can tell the sender that you read the mail.
+    pub crl_checks: bool,
+}
+
+impl Default for GpgsmConfig {
+    fn default() -> Self {
+        Self { program: "gpgsm".into(), crl_checks: false }
+    }
+}
+
 /// `profiles/<name>/profile.toml`
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -310,6 +328,8 @@ pub struct AccountConfig {
     /// Sign in through the browser instead of with a password.
     pub oauth2: Option<OAuth2Config>,
     pub pgp: Option<PgpConfig>,
+    /// S/MIME. Only per account: a certificate is issued for an address.
+    pub smime: Option<SmimeConfig>,
     #[serde(default)]
     pub sync: SyncConfig,
     /// Folder for the Archive action, e.g. `"Archive/{year}"`. `{year}` and
@@ -525,6 +545,22 @@ pub struct PgpConfig {
     pub encrypt_when_possible: bool,
     /// Encrypt the subject too (RFC 9788); servers see "[...]".
     #[serde(default = "yes")]
+    pub encrypt_subject: bool,
+}
+
+/// `[smime]` in an account file.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SmimeConfig {
+    /// Fingerprint of the account's certificate (`0x` prefix optional).
+    pub key: String,
+    #[serde(default)]
+    pub sign_by_default: bool,
+    #[serde(default)]
+    pub encrypt_when_possible: bool,
+    /// Encrypt the subject too (RFC 9788). Off, unlike for OpenPGP: common
+    /// S/MIME clients such as Outlook only show "[...]" then.
+    #[serde(default)]
     pub encrypt_subject: bool,
 }
 

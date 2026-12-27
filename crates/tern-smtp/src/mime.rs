@@ -302,6 +302,37 @@ pub fn encrypted_entity(armored: &[u8]) -> Vec<u8> {
     multipart("encrypted; protocol=\"application/pgp-encrypted\"", &[control, data])
 }
 
+/// RFC 8551 §3.5.3: multipart/signed around `signed` (exact bytes) with a
+/// detached CMS signature (DER).
+pub fn smime_signed_entity(signed: &[u8], signature: &[u8], micalg: &str) -> Vec<u8> {
+    let sig = entity(
+        &[
+            "Content-Type: application/pkcs7-signature; name=\"smime.p7s\"".into(),
+            "Content-Description: S/MIME digital signature".into(),
+            "Content-Disposition: attachment; filename=\"smime.p7s\"".into(),
+            "Content-Transfer-Encoding: base64".into(),
+        ],
+        &base64_lines(signature),
+    );
+    let params = format!("signed; micalg={micalg}; protocol=\"application/pkcs7-signature\"");
+    multipart(&params, &[signed.to_vec(), sig])
+}
+
+/// RFC 8551 §3.3 and §3.4: an encrypted CMS object (DER). `authenticated`:
+/// it is protected against changes (AuthEnvelopedData).
+pub fn smime_encrypted_entity(cms: &[u8], authenticated: bool) -> Vec<u8> {
+    let kind = if authenticated { "authEnveloped-data" } else { "enveloped-data" };
+    entity(
+        &[
+            format!("Content-Type: application/pkcs7-mime; smime-type={kind};{CRLF} name=\"smime.p7m\""),
+            "Content-Description: S/MIME encrypted message".into(),
+            "Content-Disposition: attachment; filename=\"smime.p7m\"".into(),
+            "Content-Transfer-Encoding: base64".into(),
+        ],
+        &base64_lines(cms),
+    )
+}
+
 /// Message-level header fields.
 #[derive(Debug, Clone, Default)]
 pub struct Headers {

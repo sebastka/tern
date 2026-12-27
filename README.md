@@ -7,7 +7,7 @@
 
 A desktop mail client that only speaks standard protocols (IMAP, SMTP, ManageSieve), keeps
 a full offline copy of your mail, is configured through TOML files only, and
-uses the system `gpg` for OpenPGP. The core is Rust, the frontend C++/Qt 6 Widgets.
+uses the system `gpg` for OpenPGP and `gpgsm` for S/MIME. The core is Rust, the frontend C++/Qt 6 Widgets.
 
 - Design: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Implementation decisions and known limitations: [DECISIONS.md](DECISIONS.md)
@@ -104,6 +104,12 @@ sign_by_default = false
 encrypt_when_possible = true
 encrypt_subject = true              # default; false leaves the subject of encrypted mail readable
 
+[smime]                             # optional: S/MIME (see below)
+key = "F47B4D8F163BC52CBA5C93C1D01BC8D34D5C92AE"   # the certificate's 40-digit fingerprint
+sign_by_default = false
+encrypt_when_possible = false
+encrypt_subject = false             # default; Outlook and others would only show "[...]"
+
 [sync]                              # optional
 poll_interval_secs = 300            # folders without IDLE; at least 30
 idle_folders = ["Lists/work"]       # IDLE on these as well as INBOX; folder patterns (see below)
@@ -158,6 +164,27 @@ and no secret signing key when `sign_by_default = true`. Encrypted mail also
 goes to your own key, so you can read your sent copies.
 
 With `encrypt_subject`, the real subject of an encrypted message is inside the encrypted part (RFC 9788), and servers only see `[...]`. So does a recipient whose mail program doesn't know this; Thunderbird does. Sender, recipients and date stay readable: they are needed for delivery. Replies to encrypted mail always protect the subject, whatever the setting. When reading, the message list shows `[...]` until you open the message; the real subject is kept in memory only, so the search doesn't find it.
+
+### S/MIME
+
+S/MIME uses `gpgsm`, which belongs to GnuPG and keeps its own certificates. Your certificate usually comes as a `.p12` or `.pfx` file with the secret key in it:
+
+```sh
+gpgsm --import me.p12
+gpgsm --with-colons --list-secret-keys | grep ^fpr     # the fingerprint for `[smime] key`
+gpgsm --with-validation --list-keys me@example.org     # asks whether to trust the root certificate
+```
+
+`gpgsm` trusts no authority by itself. The last command asks you about the root certificate; compare its fingerprint with the one the authority publishes. Without this, you can neither sign nor encrypt. Tern never asks this question itself: it could come up just because you opened a message. It shows such a signature as a warning instead. If the issuer's certificates are missing, get them from the authority and import them the same way.
+
+A signature is only shown as good if the certificate is trusted **and** was issued for the sender's address. The certificates of signed messages you open are kept by `gpgsm`, so you can encrypt to somebody once you opened a signed message from them, provided their certificate is trusted.
+
+If an account has both `[pgp]` and `[smime]`, the composer lets you choose. OpenPGP comes first, unless `[pgp]` is only set in `profile.toml`. Replies use what the original used. Differences from OpenPGP:
+
+- Encrypted messages can't have Bcc recipients: S/MIME would show them to all the others.
+- Older encryption (CBC, which many programs still use) doesn't reveal whether a message was changed on the way. Somebody could abuse that to send the decrypted text to their server through an image address ("EFAIL"). Such messages never load remote content, unless a good signature inside covers them.
+- Tern encrypts with AES-256-CBC, which practically every program can read. `gpgsm` can't yet read messages that other programs encrypted with the newer AES-GCM; Tern says so if you get one.
+- Revoked certificates aren't noticed unless you set `crl_checks = true` under `[gpgsm]` in `tern.toml`. Checking contacts a server named in the sender's certificate, which can tell the sender that you read the message.
 
 ### Server filters (Sieve)
 
@@ -281,6 +308,10 @@ group_by_date = true                # "Today", "Yesterday", "Last week", monthsâ
 program = "gpg"
 wkd_lookup = false                  # look up missing recipient keys via WKD
 
+[gpgsm]                             # S/MIME
+program = "gpgsm"
+crl_checks = false                  # check for revoked certificates; contacts servers (see S/MIME)
+
 [compose]
 format = "plain"                    # default editor: plain | markdown | html (no signature here)
 
@@ -397,7 +428,7 @@ Tern can open the `mailto:` links you click in a browser or another application.
 
 While you write, Tern keeps a copy on disk every few seconds. If Tern or the computer crashes, the message opens again at the next start. Closing the composer asks whether to save the message; Ctrl+S saves it at any time. Saved drafts go to the account's Drafts folder, with their attachments and Bcc, so you can continue in another mail client. To continue in Tern, press Enter or double-click in the Drafts folder. Sending a draft removes it from there.
 
-Drafts that will be encrypted are never stored in clear. If Encrypt is on, the account has `encrypt_when_possible`, or the message quotes encrypted mail, both copies are encrypted to your own key (`[pgp] key`). The subject is encrypted too; the recipients stay readable. Without a key, such a message can't be saved as a draft.
+Drafts that will be encrypted are never stored in clear. If Encrypt is on, the account has `encrypt_when_possible`, or the message quotes encrypted mail, both copies are encrypted to your own key (`[pgp] key` or `[smime] key`). The subject is encrypted too; the recipients stay readable. Without a key, such a message can't be saved as a draft.
 
 ## Exporting mail
 

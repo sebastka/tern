@@ -88,7 +88,7 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     setAttribute(Qt::WA_DeleteOnClose);
     resize(820, 700);
 
-    // Main toolbar: send, attach, editor mode, PGP.
+    // Main toolbar: send, attach, editor mode, signing and encryption.
     auto *toolbar = new QToolBar(this);
     toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     QAction *send = toolbar->addAction(QIcon::fromTheme(QStringLiteral("mail-send")), tr("Send"), this,
@@ -110,8 +110,12 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     toolbar->addSeparator();
     m_sign = new QCheckBox(tr("Sign"), toolbar);
     m_encrypt = new QCheckBox(tr("Encrypt"), toolbar);
+    m_method = new QComboBox(toolbar);
+    m_method->addItems({tr("OpenPGP"), tr("S/MIME")});
+    m_method->setToolTip(tr("What to sign and encrypt with"));
     toolbar->addWidget(m_sign);
     toolbar->addWidget(m_encrypt);
+    m_methodAction = toolbar->addWidget(m_method);
     auto *spacer = new QWidget(toolbar);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     toolbar->addWidget(spacer);
@@ -253,12 +257,13 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     m_initialBody = body();
     m_sign->setChecked(draft.sign);
     m_encrypt->setChecked(draft.encrypt);
-    for (const auto &a : core().accounts())
-        if (qs(a.id) == qs(draft.account)) {
-            m_sign->setEnabled(a.has_pgp_key);
-            m_sign->setToolTip(a.has_pgp_key ? QString() : tr("No PGP key configured for this account"));
-            m_encryptWhenPossible = a.encrypt_when_possible;
-        }
+    setAccountKeys(draft.smime);
+    // activated() is user input only.
+    connect(m_method, &QComboBox::activated, this, [this] {
+        updateKeySettings();
+        checkRecipientKeys();
+        touched();
+    });
     connect(m_formatBox, &QComboBox::currentIndexChanged, this, &ComposeWindow::formatSelected);
     connect(m_from, &QComboBox::currentIndexChanged, this, &ComposeWindow::accountChanged);
 
@@ -486,15 +491,9 @@ void ComposeWindow::syncFormatActions()
 void ComposeWindow::accountChanged()
 {
     const QString id = m_from->currentData().toString();
-    for (const auto &a : core().accounts()) {
-        if (qs(a.id) != id)
-            continue;
-        m_sign->setEnabled(a.has_pgp_key);
-        m_sign->setToolTip(a.has_pgp_key ? QString() : tr("No PGP key configured for this account"));
-        m_encryptWhenPossible = a.encrypt_when_possible;
-    }
+    setAccountKeys(smime());
     // An untouched new message follows the account: its signature, editor
-    // mode and PGP defaults. Edited text is never replaced.
+    // mode, method and signing defaults. Edited text is never replaced.
     bool untouched = false;
     if (!bodyModified() && !draftMessage().valid() && !m_draft.recovered) {
         const QStringList now = fields();
@@ -503,6 +502,7 @@ void ComposeWindow::accountChanged()
         const ffi::Draft fresh = core().new_draft(rs(id));
         setBody(qs(fresh.body), fresh.format);
         m_initialBody = body();
+        setAccountKeys(fresh.smime);
         m_sign->setChecked(fresh.sign && m_sign->isEnabled());
     } else if (!m_sign->isEnabled()) {
         m_sign->setChecked(false);
@@ -515,9 +515,47 @@ void ComposeWindow::accountChanged()
         touched();
 }
 
+bool ComposeWindow::smime() const
+{
+    return m_method->currentIndex() == 1;
+}
+
+void ComposeWindow::setAccountKeys(bool smime)
+{
+    const QString id = m_from->currentData().toString();
+    for (const auto &a : core().accounts()) {
+        if (qs(a.id) != id)
+            continue;
+        const bool both = a.has_pgp_key && a.has_smime_key;
+        // A reply to encrypted mail keeps its method even without a key of
+        // the account's own.
+        if (!both && !m_draft.encryption_required)
+            smime = a.has_smime_key;
+        m_methodAction->setVisible(both);
+    }
+    m_method->setCurrentIndex(smime ? 1 : 0);
+    updateKeySettings();
+}
+
+void ComposeWindow::updateKeySettings()
+{
+    const QString id = m_from->currentData().toString();
+    for (const auto &a : core().accounts()) {
+        if (qs(a.id) != id)
+            continue;
+        const bool hasKey = smime() ? a.has_smime_key : a.has_pgp_key;
+        m_sign->setEnabled(hasKey);
+        m_sign->setToolTip(hasKey    ? QString()
+                           : smime() ? tr("No S/MIME certificate configured for this account")
+                                     : tr("No PGP key configured for this account"));
+        m_encryptWhenPossible = smime() ? a.smime_encrypt_when_possible : a.encrypt_when_possible;
+    }
+}
+
 void ComposeWindow::checkRecipientKeys()
 {
-    const ffi::RecipientKeys keys = core().recipient_keys(rs(m_to->text()), rs(m_cc->text()), rs(m_bcc->text()));
+    const ffi::RecipientKeys keys =
+        core().recipient_keys(smime(), rs(m_to->text()), rs(m_cc->text()), rs(m_bcc->text()));
     // Half-typed addresses: decide once they parse.
     if (!keys.valid)
         return;
@@ -532,15 +570,19 @@ void ComposeWindow::checkRecipientKeys()
 
     QString tip;
     if (keys.recipients == 0)
-        tip = tr("Encrypt with the recipients' OpenPGP keys");
+        tip = smime() ? tr("Encrypt with the recipients' S/MIME certificates")
+                      : tr("Encrypt with the recipients' OpenPGP keys");
     else if (allHaveKeys)
-        tip = tr("Every recipient has a key in your keyring");
+        tip = smime() ? tr("Every recipient has a valid certificate in your keyring")
+                      : tr("Every recipient has a key in your keyring");
+    else if (smime())
+        tip = tr("No valid certificate in your keyring for:\n%1").arg(missing.join(u'\n'));
     else
         tip = tr("No key in your keyring for:\n%1").arg(missing.join(u'\n'));
     if (m_draft.encryption_required)
         tip += QStringLiteral("\n\n") + tr("This replies to or forwards encrypted mail: sending it unencrypted exposes the quoted text.");
     else if (m_encrypt->isChecked() && !missing.isEmpty())
-        tip += QStringLiteral("\n\n") + tr("Sending will look for these keys (WKD, if enabled) and fail if one is missing.");
+        tip += QStringLiteral("\n\n") + (smime() ? tr("Sending will fail. A signed message from them brings their certificate.") : tr("Sending will look for these keys (WKD, if enabled) and fail if one is missing."));
     m_encrypt->setToolTip(tip);
     // Make a missing key visible without hovering.
     m_encrypt->setIcon(m_encrypt->isChecked() && !missing.isEmpty()
@@ -577,7 +619,8 @@ QStringList ComposeWindow::fields() const
                   m_bcc->text(),
                   m_subject->text(),
                   m_sign->isChecked() ? QStringLiteral("sign") : QString(),
-                  m_encrypt->isChecked() ? QStringLiteral("encrypt") : QString()};
+                  m_encrypt->isChecked() ? QStringLiteral("encrypt") : QString(),
+                  smime() ? QStringLiteral("smime") : QString()};
     for (int i = 0; i < m_attachments->count(); ++i)
         f << m_attachments->item(i)->data(Qt::UserRole).toString();
     return f;
@@ -614,6 +657,7 @@ ffi::Draft ComposeWindow::currentDraft() const
     d.subject = rs(m_subject->text());
     d.body = rs(body());
     d.format = m_format;
+    d.smime = smime();
     d.sign = m_sign->isChecked();
     d.encrypt = m_encrypt->isChecked();
     d.attachments.clear();

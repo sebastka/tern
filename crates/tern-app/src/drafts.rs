@@ -2,7 +2,7 @@
 //! server's Drafts folder.
 //!
 //! * **Autosave** (while a composer is open): `<account>/drafts/<id>.json`, or
-//!   `<id>.asc` when it must be encrypted. Holds the composer's fields only;
+//!   `<id>.asc` when it must be encrypted (OpenPGP, or S/MIME in binary form). Holds the composer's fields only;
 //!   files are referenced by path. Left behind by a crash, it is opened again
 //!   at the next start.
 //! * **Saved draft**: a normal message in the Drafts folder, with its
@@ -17,14 +17,14 @@ use std::path::PathBuf;
 use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
 use serde::{Deserialize, Serialize};
 use tern_core::Address;
-use tern_pgp::Gpg;
 use tern_smtp::mime::{self, Attachment};
 use tern_smtp::outbox::write_atomic;
 
 use crate::compose;
+use crate::crypto::{Crypto, OwnKey};
 use crate::format;
 use crate::render::{self, Rendered};
-use crate::types::{BodyFormat, Draft};
+use crate::types::{BodyFormat, CryptoMethod, Draft};
 
 /// `Draft::attachments` entries that aren't files but attachments of the
 /// message the draft was opened from: `tern-attachment:<hash>/<file name>`.
@@ -152,10 +152,10 @@ pub struct Forwarded {
 pub async fn build(
     draft: &Draft,
     from: &Address,
-    gpg: &Gpg,
+    crypto: &Crypto,
     held: &Held,
     forwarded: Option<Forwarded>,
-    encrypt_to: Option<&str>,
+    encrypt_to: Option<OwnKey<'_>>,
 ) -> Result<Vec<u8>, String> {
     let mut extra = Vec::new();
     // Half-typed addresses don't fit an address field: kept as text.
@@ -202,8 +202,7 @@ pub async fn build(
         Some(key) => {
             let (outer, content) = mime::protect_headers(&headers, &content);
             headers = outer;
-            let armored = gpg.encrypt(&content, &[], &[], None, Some(key)).await.map_err(|e| e.to_string())?;
-            mime::encrypted_entity(&armored)
+            crypto.entity_to_self(&content, key).await.map_err(|e| e.to_string())?
         }
         None => content,
     };
@@ -215,6 +214,7 @@ pub async fn build(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct State {
     format: BodyFormat,
+    method: CryptoMethod,
     sign: bool,
     encrypt: bool,
     encryption_required: bool,
@@ -245,7 +245,13 @@ pub fn from_rejected(raw: &[u8], recipients: &[String], state: &str) -> Vec<u8> 
 
 impl State {
     fn of(d: &Draft) -> Self {
-        Self { format: d.format, sign: d.sign, encrypt: d.encrypt, encryption_required: d.encryption_required }
+        Self {
+            format: d.format,
+            method: d.method,
+            sign: d.sign,
+            encrypt: d.encrypt,
+            encryption_required: d.encryption_required,
+        }
     }
 
     fn to_header(self) -> String {
@@ -255,9 +261,12 @@ impl State {
             BodyFormat::Html => "html",
         };
         let mut s = format!("format={format}");
-        for (name, on) in
-            [("sign", self.sign), ("encrypt", self.encrypt), ("encryption-required", self.encryption_required)]
-        {
+        for (name, on) in [
+            ("smime", self.method == CryptoMethod::Smime),
+            ("sign", self.sign),
+            ("encrypt", self.encrypt),
+            ("encryption-required", self.encryption_required),
+        ] {
             if on {
                 s.push_str("; ");
                 s.push_str(name);
@@ -267,11 +276,18 @@ impl State {
     }
 
     fn parse(header: &str) -> Self {
-        let mut s = Self { format: BodyFormat::Plain, sign: false, encrypt: false, encryption_required: false };
+        let mut s = Self {
+            format: BodyFormat::Plain,
+            method: CryptoMethod::OpenPgp,
+            sign: false,
+            encrypt: false,
+            encryption_required: false,
+        };
         for item in header.split(';').map(str::trim) {
             match item {
                 "format=markdown" => s.format = BodyFormat::Markdown,
                 "format=html" => s.format = BodyFormat::Html,
+                "smime" => s.method = CryptoMethod::Smime,
                 "sign" => s.sign = true,
                 "encrypt" => s.encrypt = true,
                 "encryption-required" => s.encryption_required = true,
@@ -303,11 +319,11 @@ fn header_text(msg: &Message<'_>, name: &str) -> Option<String> {
 
 /// Open a message from the Drafts folder in the composer, whichever client
 /// wrote it.
-pub async fn open(raw: &[u8], gpg: &Gpg) -> Result<Opened, String> {
+pub async fn open(raw: &[u8], crypto: &Crypto) -> Result<Opened, String> {
     let parser = MessageParser::default();
     let outer = parser.parse(raw).ok_or("the message cannot be read")?;
     let mut r = Rendered::default();
-    let Some(content) = render::unwrap_pgp(raw, gpg, &mut r).await else { return Err(r.text) };
+    let Some(content) = render::unwrap_crypto(raw, crypto, &mut r).await else { return Err(r.text) };
     let inner = parser.parse(&content).ok_or("the message cannot be read")?;
 
     let state = header_text(&outer, STATE_HEADER).map(|h| State::parse(&h));
@@ -365,6 +381,7 @@ pub async fn open(raw: &[u8], gpg: &Gpg) -> Result<Opened, String> {
         in_reply_to: outer.in_reply_to().as_text().unwrap_or_default().to_owned(),
         references: references.join(" "),
         attachments,
+        method: state.map_or(r.method.unwrap_or_default(), |s| s.method),
         sign: state.is_some_and(|s| s.sign),
         encrypt: state.map_or(r.encrypted, |s| s.encrypt),
         encryption_required: state.is_some_and(|s| s.encryption_required),
@@ -382,7 +399,7 @@ mod tests {
     }
 
     async fn reopen(d: &Draft, held: &Held, forwarded: Option<Forwarded>) -> (Vec<u8>, Opened) {
-        let gpg = Gpg::new("gpg");
+        let gpg = Crypto::from(tern_pgp::Gpg::new("gpg"));
         let raw = build(d, &me(), &gpg, held, forwarded, None).await.unwrap();
         assert!(raw.is_ascii());
         let opened = open(&raw, &gpg).await.unwrap();
@@ -407,6 +424,7 @@ mod tests {
                 references: "r@x p@x".into(),
                 sign: true,
                 encryption_required: true,
+                method: CryptoMethod::Smime,
                 ..Default::default()
             };
             let (_, o) = reopen(&d, &Held::new(), None).await;
@@ -471,7 +489,7 @@ mod tests {
     async fn draft_from_another_client() {
         let raw = b"From: me@x.org\r\nTo: Ann <ann@x.org>\r\nBcc: b@x.org\r\nSubject: Hi\r\n\
 Content-Type: text/plain; format=flowed\r\n\r\none \r\ntwo\r\n";
-        let o = open(raw, &Gpg::new("gpg")).await.unwrap();
+        let o = open(raw, &tern_pgp::Gpg::new("gpg").into()).await.unwrap();
         assert!(!o.by_tern);
         assert_eq!(o.draft.format, BodyFormat::Plain);
         assert_eq!(o.draft.to, "\"Ann\" <ann@x.org>");
@@ -488,7 +506,7 @@ Content-Type: text/plain; format=flowed\r\n\r\none \r\ntwo\r\n";
 Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
 --b\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename=o.eml\r\n\r\n\
 From: a@x.org\r\nSubject: orig\r\n\r\nbody\r\n--b--\r\n";
-        let o = open(raw, &Gpg::new("gpg")).await.unwrap();
+        let o = open(raw, &tern_pgp::Gpg::new("gpg").into()).await.unwrap();
         let att = o.held.values().next().unwrap();
         assert_eq!(String::from_utf8_lossy(&att.data).trim_end(), "From: a@x.org\r\nSubject: orig\r\n\r\nbody");
 
@@ -506,7 +524,7 @@ From: a@x.org\r\nSubject: orig\r\n\r\nbody\r\n--b--\r\n";
 --b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\
 Content-Transfer-Encoding: quoted-printable\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\n\
 caf=E9\r\n--b--\r\n";
-        let o = open(raw, &Gpg::new("gpg")).await.unwrap();
+        let o = open(raw, &tern_pgp::Gpg::new("gpg").into()).await.unwrap();
         let att = o.held.values().next().unwrap();
         assert_eq!(
             (att.data.as_slice(), att.content_type.as_str()),

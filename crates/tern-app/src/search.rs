@@ -194,12 +194,13 @@ impl BodyIndex {
     }
 }
 
-/// PGP/MIME, at any level.
+/// PGP/MIME or S/MIME, at any level.
 pub(crate) fn is_encrypted(msg: &Message<'_>) -> bool {
     msg.parts.iter().any(|p| {
         p.content_type().is_some_and(|c| {
-            c.ctype().eq_ignore_ascii_case("multipart")
-                && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("encrypted"))
+            (c.ctype().eq_ignore_ascii_case("multipart")
+                && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("encrypted")))
+                || tern_core::headers::is_smime_encrypted(c)
         })
     })
 }

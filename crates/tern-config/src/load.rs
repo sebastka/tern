@@ -205,6 +205,9 @@ pub fn load_global(config_dir: &Path) -> Result<GlobalConfig, ConfigErrors> {
     if cfg.gpg.program.trim().is_empty() {
         issues.push(ConfigIssue { file: file.clone(), message: "gpg.program must not be empty".into() });
     }
+    if cfg.gpgsm.program.trim().is_empty() {
+        issues.push(ConfigIssue { file: file.clone(), message: "gpgsm.program must not be empty".into() });
+    }
     if !(1..=4096).contains(&cfg.memory.message_cache_mb) {
         issues.push(ConfigIssue {
             file: file.clone(),
@@ -416,6 +419,18 @@ fn validate_pgp(p: &PgpConfig, push: &mut impl FnMut(String)) {
     }
 }
 
+/// `smime.key`: the certificate's SHA-1 fingerprint, as gpgsm lists it.
+fn validate_smime(s: &SmimeConfig, push: &mut impl FnMut(String)) {
+    let key = s.key.strip_prefix("0x").or_else(|| s.key.strip_prefix("0X")).unwrap_or(&s.key);
+    if key.len() != 40 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
+        push(format!(
+            "smime.key {:?}: expected the certificate's fingerprint, 40 hex digits without colons or spaces \
+             (the `fpr` line of gpgsm --with-colons --list-secret-keys)",
+            s.key
+        ));
+    }
+}
+
 fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &mut Vec<ConfigIssue>) {
     let mut push = |m: String| issues.push(ConfigIssue { file: file.into(), message: m });
     validate_archive(c.archive.as_deref(), &mut push);
@@ -472,6 +487,9 @@ fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &
     }
     if let Some(p) = &c.pgp {
         validate_pgp(p, &mut push);
+    }
+    if let Some(s) = &c.smime {
+        validate_smime(s, &mut push);
     }
     if c.sync.poll_interval_secs < 30 {
         push("sync.poll_interval_secs must be at least 30".into());
@@ -823,6 +841,27 @@ encrypt_when_possible = true
         for bad in ["lookup = \"always\"", "lookup = \"all\"\nsources = []", "sources = [\"gravatar\"]"] {
             write(t.path(), "tern.toml", &format!("[avatars]\n{bad}\n"));
             assert!(load_global(t.path()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn smime_key_formats() {
+        let count = |key: &str| {
+            let mut n = 0;
+            let config: SmimeConfig = toml::from_str(&format!("key = {key:?}")).unwrap();
+            assert!(!config.encrypt_subject);
+            validate_smime(&config, &mut |_| n += 1);
+            n
+        };
+        assert_eq!(count("F47B4D8F163BC52CBA5C93C1D01BC8D34D5C92AE"), 0);
+        assert_eq!(count("0xf47b4d8f163bc52cba5c93c1d01bc8d34d5c92ae"), 0);
+        for bad in [
+            "",
+            "D01BC8D34D5C92AE",
+            "F4:7B:4D:8F:16:3B:C5:2C:BA:5C:93:C1:D0",
+            "--homedir=/tmp/aaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert_eq!(count(bad), 1, "{bad}");
         }
     }
 

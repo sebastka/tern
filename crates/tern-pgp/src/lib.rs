@@ -1,11 +1,14 @@
-//! OpenPGP through the system `gpg` binary (ARCHITECTURE.md §11).
+//! OpenPGP through the system `gpg` binary, and S/MIME through `gpgsm`
+//! ([`smime`]) (ARCHITECTURE.md §11).
 //!
 //! Every invocation uses `--batch --no-tty --status-fd 2 --with-colons` and
 //! only the machine-readable `[GNUPG:]` status lines are interpreted. The
 //! user's keyring, gpg-agent, smartcards and pinentry are used as configured.
 //! Plaintext only ever lives in memory: it goes through pipes, never files.
 
-use std::path::PathBuf;
+pub mod smime;
+
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::io::AsyncWriteExt;
@@ -20,6 +23,10 @@ pub enum PgpError {
     Failed(String),
     #[error("no public key usable for encryption to: {0}")]
     MissingKeys(String),
+    #[error("gpgsm failed: {0}")]
+    Smime(String),
+    #[error("no valid S/MIME certificate for: {0}")]
+    MissingCerts(String),
     #[error("decryption failed: {0}")]
     Decrypt(String),
 }
@@ -337,6 +344,42 @@ struct Output {
     stderr_text: String,
 }
 
+/// Run gpg or gpgsm, which share their options and status lines.
+async fn run_program(program: &str, homedir: Option<&Path>, args: &[&str], input: &[u8]) -> Result<Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(["--batch", "--no-tty", "--status-fd", "2", "--with-colons"]);
+    if let Some(h) = homedir {
+        cmd.arg("--homedir").arg(h);
+    }
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    debug!(program, ?args, "gpg");
+    let mut child = cmd.spawn().map_err(|e| PgpError::Spawn(program.to_owned(), e))?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let input = input.to_vec();
+    // Feed stdin concurrently: gpg may fill stdout before reading all
+    // input, which would deadlock a sequential write-then-read.
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(&input).await;
+        let _ = stdin.shutdown().await;
+    });
+    let out = child.wait_with_output().await.map_err(|e| PgpError::Spawn(program.to_owned(), e))?;
+    let _ = writer.await;
+    let stderr_text = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| !l.starts_with("[GNUPG:]"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Output { ok: out.status.success(), stdout: out.stdout, status: parse_status(&out.stderr), stderr_text })
+}
+
+/// A detached signature in a file: gpg needs one of the two inputs from a
+/// file, and the signature isn't secret.
+fn write_temp(signature: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let mut f = tempfile::Builder::new().prefix("tern-sig").tempfile().map_err(|e| PgpError::Failed(e.to_string()))?;
+    std::io::Write::write_all(&mut f, signature).map_err(|e| PgpError::Failed(e.to_string()))?;
+    Ok(f)
+}
+
 impl Gpg {
     pub fn new(program: impl Into<String>) -> Self {
         Self { program: program.into(), homedir: None, wkd: false }
@@ -353,30 +396,7 @@ impl Gpg {
     }
 
     async fn run(&self, args: &[&str], input: &[u8]) -> Result<Output> {
-        let mut cmd = Command::new(&self.program);
-        cmd.args(["--batch", "--no-tty", "--status-fd", "2", "--with-colons"]);
-        if let Some(h) = &self.homedir {
-            cmd.arg("--homedir").arg(h);
-        }
-        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        debug!(?args, "gpg");
-        let mut child = cmd.spawn().map_err(|e| PgpError::Spawn(self.program.clone(), e))?;
-        let mut stdin = child.stdin.take().expect("piped");
-        let input = input.to_vec();
-        // Feed stdin concurrently: gpg may fill stdout before reading all
-        // input, which would deadlock a sequential write-then-read.
-        let writer = tokio::spawn(async move {
-            let _ = stdin.write_all(&input).await;
-            let _ = stdin.shutdown().await;
-        });
-        let out = child.wait_with_output().await.map_err(|e| PgpError::Spawn(self.program.clone(), e))?;
-        let _ = writer.await;
-        let stderr_text = String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .filter(|l| !l.starts_with("[GNUPG:]"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(Output { ok: out.status.success(), stdout: out.stdout, status: parse_status(&out.stderr), stderr_text })
+        run_program(&self.program, self.homedir.as_deref(), args, input).await
     }
 
     /// Decrypt (and verify, if signed) an OpenPGP message.
@@ -436,10 +456,7 @@ impl Gpg {
 
     /// Verify a detached signature over `data`.
     pub async fn verify_detached(&self, data: &[u8], signature: &[u8]) -> Result<Signature> {
-        // gpg needs one of the two from a file; the signature isn't secret.
-        let mut sig =
-            tempfile::Builder::new().prefix("tern-sig").tempfile().map_err(|e| PgpError::Failed(e.to_string()))?;
-        std::io::Write::write_all(&mut sig, signature).map_err(|e| PgpError::Failed(e.to_string()))?;
+        let sig = write_temp(signature)?;
         let path = sig.path().to_string_lossy().into_owned();
         let out = self.run(&["--verify", &path, "-"], data).await?;
         Ok(signature_from_status(&out.status).unwrap_or(Signature::Error(out.stderr_text)))
