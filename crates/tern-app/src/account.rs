@@ -559,9 +559,10 @@ impl Worker {
         let id = tern_smtp::mime::random_token();
         let draft = crate::drafts::from_rejected(raw, &item.meta.recipients, &item.meta.draft_state);
         self.acc.autosaves.save_message(&id, &draft)?;
+        // Out of the outbox before the composer opens; it opens in any case.
+        let removed = self.acc.outbox.remove(&item.id);
         self.hub.draft_refused(&self.acc.id, id);
-        self.acc.outbox.remove(&item.id)?;
-        Ok(true)
+        removed.map(|()| true)
     }
 
     /// Best-effort bookkeeping after a successful send: copy to Sent and mark

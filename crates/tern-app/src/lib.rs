@@ -696,7 +696,11 @@ impl App {
         drop(state);
         *lock(&self.inner.list) = ListState::default();
         lock(&self.inner.cache).clear();
-        lock(&self.inner.drafts).clear();
+        // Autosaves may still be running: without the revisions, an outdated
+        // one would replace a newer one or bring back a closed draft.
+        for o in lock(&self.inner.drafts).values_mut() {
+            *o = OpenDraft { revision: o.revision, ..Default::default() };
+        }
     }
 }
 
@@ -1354,17 +1358,29 @@ impl Inner {
         if let Some(key) = key {
             data = self.gpg().encrypt(&data, &[], &[], None, Some(key)).await.map_err(|e| e.to_string())?;
         }
+        self.write_autosave(&who.acc, &draft.id, &data, key.is_some(), revision).map_err(|e| e.to_string())
+    }
+
+    /// Store an autosave, unless a newer one was stored or the draft closed.
+    fn write_autosave(
+        &self,
+        acc: &AccountRt,
+        id: &str,
+        data: &[u8],
+        encrypted: bool,
+        revision: u64,
+    ) -> std::io::Result<()> {
         // Under the lock: nothing may close the draft in the middle.
         let mut open = lock(&self.drafts);
-        let o = open.entry(draft.id.clone()).or_default();
+        let o = open.entry(id.to_owned()).or_default();
         if o.revision > revision {
             return Ok(());
         }
         o.revision = revision;
-        who.acc.autosaves.save(&draft.id, &data, key.is_some()).map_err(|e| e.to_string())?;
+        acc.autosaves.save(id, data, encrypted)?;
         // The From account may have changed since the last one.
-        for other in self.accounts().iter().filter(|a| a.id != who.acc.id) {
-            other.autosaves.remove(&draft.id).map_err(|e| e.to_string())?;
+        for other in self.accounts().iter().filter(|a| a.id != acc.id) {
+            other.autosaves.remove(id)?;
         }
         Ok(())
     }
@@ -1635,5 +1651,38 @@ async fn ticker(weak: Weak<Inner>) {
                 tokio::spawn(async move { inner.load_message(key).await });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An autosave can still be running when Tern quits.
+    #[test]
+    fn late_autosaves_are_discarded_after_closing_the_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = tern_config::Dirs::rooted(root.path());
+        let accounts = dirs.config.join("profiles/test/accounts");
+        std::fs::create_dir_all(&accounts).unwrap();
+        let server = "host = \"127.0.0.1\"\nport = 9\ntls = \"insecure-plaintext\"\nusername = \"me\"\npassword.command = \"echo x\"\n";
+        let config = format!("name = \"Me\"\nemail = \"me@example.org\"\n[imap]\n{server}[smtp]\n{server}");
+        std::fs::write(accounts.join("local.toml"), config).unwrap();
+        let app = App::with_dirs(dirs, |_| {});
+        app.open_profile("test").unwrap();
+        let inner = app.inner.clone();
+        let acc = inner.account("local").unwrap();
+
+        let (older, newer) = (next_number(), next_number());
+        inner.write_autosave(&acc, "edited", b"newer", false, newer).unwrap();
+        inner.write_autosave(&acc, "sent", b"text", false, older).unwrap();
+        inner.close_draft("sent");
+        app.close_profile();
+        inner.write_autosave(&acc, "edited", b"older", false, older).unwrap();
+        inner.write_autosave(&acc, "sent", b"text", false, newer).unwrap();
+
+        let dir = tern_config::Dirs::rooted(root.path()).profile_data("test").join("local/drafts");
+        assert_eq!(std::fs::read(dir.join("edited.json")).unwrap(), b"newer");
+        assert!(!dir.join("sent.json").exists());
     }
 }

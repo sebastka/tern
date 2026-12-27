@@ -111,7 +111,11 @@ fn autosave_survives_a_crash_until_closed() {
     let mut d = first.app.new_draft("local");
     d.to = "half-typed@".into();
     d.body = "first words".into();
-    first.app.autosave_draft(d.clone());
+    // Several, so that some are still waiting when the newest is written and
+    // Tern quits: they must not replace it.
+    for _ in 0..50 {
+        first.app.autosave_draft(d.clone());
+    }
     d.body = "first words, and more".into();
     first.app.autosave_draft(d.clone());
     until("autosave", || {
