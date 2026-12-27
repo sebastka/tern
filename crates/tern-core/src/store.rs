@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
 use crate::Result;
 use crate::model::*;
@@ -86,6 +86,11 @@ CREATE TRIGGER messages_au AFTER UPDATE OF subject, from_text, to_text ON messag
 END;
 "#;
 
+/// Beginnings of the message texts, for the card list. Not part of `SCHEMA`:
+/// it can be built again from the blobs, and older versions of Tern can still
+/// open the store.
+const SNIPPETS: &str = "CREATE TABLE IF NOT EXISTS snippets (blob TEXT PRIMARY KEY, text TEXT NOT NULL) WITHOUT ROWID;";
+
 /// Columns selected for [`MessageSummary`], in [`summary_from_row`] order.
 const SUMMARY_COLS: &str = "id, folder_id, uid, blob, flags, size, date, from_json, to_json, \
     cc_json, subject, message_id, in_reply_to, refs, has_attachments, encrypted";
@@ -115,6 +120,19 @@ pub struct SortInput {
     pub flags: Flags,
     pub has_attachments: bool,
     pub encrypted: bool,
+}
+
+/// What an export needs to know about a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRow {
+    pub id: MessageId,
+    pub blob: Option<String>,
+    pub flags: Flags,
+    /// Separated by spaces.
+    pub keywords: String,
+    pub date: i64,
+    /// The first sender's address.
+    pub sender: Option<String>,
 }
 
 /// A message found by [`Store::search`].
@@ -147,6 +165,16 @@ impl Store {
         Self::init(conn)
     }
 
+    /// Open an existing store for reading only, also while another process
+    /// has it open.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Self::check_version(&conn)?;
+        Ok(Self { conn: Mutex::new(conn), last_op: AtomicI64::new(0) })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -156,15 +184,22 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version == 0 {
+        if Self::check_version(&conn)? == 0 {
             conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
-        } else if version > SCHEMA_VERSION {
+        }
+        conn.execute_batch(SNIPPETS)?;
+        Ok(Self { conn: Mutex::new(conn), last_op: AtomicI64::new(0) })
+    }
+
+    /// The store's schema version, if this build can read it.
+    fn check_version(conn: &Connection) -> Result<i64> {
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
             return Err(crate::Error::Other(format!(
                 "store schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
             )));
         }
-        Ok(Self { conn: Mutex::new(conn), last_op: AtomicI64::new(0) })
+        Ok(version)
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -228,7 +263,10 @@ impl Store {
     }
 
     pub fn folders(&self) -> Result<Vec<Folder>> {
-        let conn = self.conn();
+        Self::list_folders(&self.conn())
+    }
+
+    fn list_folders(conn: &Connection) -> Result<Vec<Folder>> {
         let mut st = conn.prepare(
             "SELECT f.id, f.name, f.delimiter, f.role, f.selectable, f.uidvalidity, f.uidnext,
                     f.highestmodseq,
@@ -436,6 +474,73 @@ impl Store {
 
     pub fn count(&self, folder: FolderId) -> Result<u32> {
         Ok(self.conn().query_row("SELECT count(*) FROM messages WHERE folder_id = ?1", [folder], |r| r.get(0))?)
+    }
+
+    // --------------------------------------------------------------- snippets
+
+    /// Blobs without a snippet, those of the newest messages first.
+    pub fn missing_snippets(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT blob FROM messages WHERE blob IS NOT NULL AND blob NOT IN (SELECT blob FROM snippets)
+             GROUP BY blob ORDER BY max(date) DESC",
+        )?;
+        let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    pub fn set_snippets(&self, items: &[(String, String)]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut st = tx.prepare("INSERT OR REPLACE INTO snippets (blob, text) VALUES (?1, ?2)")?;
+            for (blob, text) in items {
+                st.execute([blob, text])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drop the snippets of deleted messages.
+    pub fn prune_snippets(&self) -> Result<usize> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM snippets WHERE blob NOT IN (SELECT blob FROM messages WHERE blob IS NOT NULL)", [])?)
+    }
+
+    pub fn snippet(&self, blob: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT text FROM snippets WHERE blob = ?1", [blob], |r| r.get(0)).optional()?)
+    }
+
+    // ----------------------------------------------------------------- export
+
+    /// All folders with all their messages, oldest first, as of one moment.
+    pub fn export_index(&self) -> Result<Vec<(Folder, Vec<ExportRow>)>> {
+        let mut conn = self.conn();
+        let conn = conn.transaction()?;
+        let folders = Self::list_folders(&conn)?;
+        let mut st = conn
+            .prepare("SELECT folder_id, id, blob, flags, keywords, date, from_json FROM messages ORDER BY date, id")?;
+        let mut by_folder: HashMap<FolderId, Vec<ExportRow>> = HashMap::new();
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let from: String = r.get(6)?;
+            let from: Vec<Address> = serde_json::from_str(&from).unwrap_or_default();
+            by_folder.entry(r.get(0)?).or_default().push(ExportRow {
+                id: r.get(1)?,
+                blob: r.get(2)?,
+                flags: Flags(r.get(3)?),
+                keywords: r.get(4)?,
+                date: r.get(5)?,
+                sender: from.into_iter().next().map(|a| a.email),
+            });
+        }
+        let with_messages = |f: Folder| {
+            let rows = by_folder.remove(&f.id).unwrap_or_default();
+            (f, rows)
+        };
+        Ok(folders.into_iter().map(with_messages).collect())
     }
 
     /// Message ids of a folder, newest first. This is the flat list order.
@@ -914,6 +1019,21 @@ mod tests {
 
         assert_eq!(s.remove_uids(inbox, &[1]).unwrap(), 1);
         assert!(search(None, "quarterly", &[]).is_empty());
+    }
+
+    #[test]
+    fn snippets() {
+        let s = Store::open_in_memory().unwrap();
+        s.sync_folder_list(&[folder("INBOX", None)]).unwrap();
+        let inbox = s.folder_by_name("INBOX").unwrap().unwrap().id;
+        s.insert_headers(inbox, &[header(1, "a@x", "Old"), header(2, "b@x", "New"), header(3, "c@x", "None")]).unwrap();
+        s.set_blobs(inbox, &[(1, "old".into()), (2, "new".into())]).unwrap();
+        assert_eq!(s.missing_snippets().unwrap(), ["new", "old"]);
+        s.set_snippets(&[("new".into(), "Hello".into()), ("gone".into(), "x".into())]).unwrap();
+        assert_eq!(s.missing_snippets().unwrap(), ["old"]);
+        assert_eq!(s.prune_snippets().unwrap(), 1);
+        assert_eq!(s.snippet("new").unwrap().as_deref(), Some("Hello"));
+        assert_eq!(s.snippet("old").unwrap(), None);
     }
 
     #[test]

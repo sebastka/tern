@@ -8,6 +8,7 @@
 #include <QMainWindow>
 #include <QMap>
 
+class QAbstractItemDelegate;
 class QLabel;
 class QLineEdit;
 class QProgressBar;
@@ -43,6 +44,8 @@ private:
     void saveState();
     // Columns and sort indicator from the config; true if anything changed.
     bool applyListLayout();
+    // Menu bar, or a button in the toolbar (`[ui] menu`).
+    void applyMenuStyle();
     void saveListLayout();
 
     void refreshFolders();
@@ -73,6 +76,7 @@ private:
     void markRead(bool read);
     void toggleFlag();
     void viewSource();
+    void editFilters();
     // Open the selected message of a Drafts folder in the composer.
     void editDraft();
     bool inDrafts() const;
@@ -116,6 +120,10 @@ private:
     bool m_layoutApplied = false;
     // `[ui] layout`: the message beside the list.
     bool m_wide = false;
+    // `[ui.message_list] style`: two lines per message instead of columns.
+    bool m_cards = false;
+    QAbstractItemDelegate *m_tableDelegate = nullptr;
+    QAbstractItemDelegate *m_cardDelegate = nullptr;
     ffi::ListColumn m_sortBy = ffi::ListColumn::Date;
     Qt::SortOrder m_sortOrder = Qt::DescendingOrder;
 
@@ -130,6 +138,8 @@ private:
     QAction *m_flagAct = nullptr;
     QAction *m_threadedAct = nullptr;
     QAction *m_sourceAct = nullptr;
+    QAction *m_filtersAct = nullptr;
+    QAction *m_menuButtonAct = nullptr;
     // Searches cover all folders of the account.
     QAction *m_allFoldersAct = nullptr;
 };

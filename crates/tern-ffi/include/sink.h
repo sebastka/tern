@@ -14,6 +14,7 @@ namespace tern::ffi {
 struct MessageView;
 struct MessageKey;
 struct Draft;
+struct SieveReply;
 
 class EventSink {
 public:
@@ -21,6 +22,8 @@ public:
 
     virtual void folder_tree_changed() const = 0;
     virtual void list_changed(std::uint32_t count) const = 0;
+    // Same rows, but with new details.
+    virtual void rows_changed() const = 0;
     virtual void message_loaded(MessageView view) const = 0;
     virtual void compose_ready(Draft draft) const = 0;
     // state: see AccountState in the generated bridge header.
@@ -31,6 +34,8 @@ public:
     // Result of save_draft; message.account is empty on error.
     virtual void draft_saved(std::uint64_t request, rust::String error, MessageKey message) const = 0;
     virtual void send_result(bool ok, rust::String text) const = 0;
+    // Result of sieve.
+    virtual void sieve_reply(SieveReply reply) const = 0;
     virtual void error(rust::String text) const = 0;
     // Open this address in the user's browser (result of sign_in).
     virtual void open_url(rust::String url) const = 0;

@@ -34,6 +34,10 @@ port = 1025
 tls = "insecure-plaintext"
 username = "demo"
 password.command = "echo pass"
+
+[sieve]
+port = 34190
+tls = "insecure-plaintext"
 EOF
 
 mkdir -p "$root/config/tern/signatures"

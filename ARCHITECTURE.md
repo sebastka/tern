@@ -16,7 +16,8 @@ about what replaced what.
 |---|---|
 | IMAP4rev1/rev2 (receive and sync) | Exchange/EWS, Graph, proprietary APIs |
 | SMTP submission (send) | Unified inbox |
-| JMAP (postponed, see §12) | Calendar, contacts, tasks |
+| Server-side filters (Sieve through ManageSieve) | |
+| JMAP (next, see §12) | Calendar, contacts, tasks |
 | Multiple accounts per profile | Built-in settings editor |
 | Multiple profiles, chosen at startup | Plugin system |
 | Full offline operation | |
@@ -40,19 +41,17 @@ run equally well in Plasma and in Hyprland.
   because of memory safety. The Qt frontend is written in C++, but it only
   displays data and never parses mail (§3, §4).
 
-## 3. UI: C++/Qt frontend first, GTK4/libadwaita later
+## 3. UI: C++/Qt frontend
 
 **Decision:**
-- **Primary frontend (now):** C++23 with **Qt 6 Widgets** (Qt 6.8 LTS or
+- **Frontend:** C++23 with **Qt 6 Widgets** (Qt 6.8 LTS or
   newer) and **QtWebEngine** for HTML mail. It is built with CMake and calls the
   Rust core through a [`cxx`](https://cxx.rs/) bridge (§4).
-- **Second frontend (later):** GTK4 + libadwaita in Rust with gtk-rs, Relm4 and
-  WebKitGTK 6, for when the main desktop moves to Hyprland. It uses the same
-  `tern-app` API (§4).
 
 *Changed:* this section first chose Qt through cxx-qt, then GTK4 first with Qt
-later. The order is now reversed: Qt first, because Plasma is the current
-desktop.
+later, then Qt first with a GTK4 frontend later. The GTK4 frontend is no longer
+planned; Qt also covers Hyprland. The boundary in §4 stays: it keeps the
+interface out of the core.
 
 **Why Qt first:**
 - Plasma is the current desktop. A Qt app gets the Breeze style, color scheme,
@@ -110,21 +109,19 @@ tern/
 ├─ Cargo.toml         # Rust workspace
 ├─ crates/
 │  ├─ tern-core/      # domain model, storage, sync engine
-│  ├─ tern-imap/      # IMAP backend (implements MailBackend)
+│  ├─ tern-imap/      # IMAP backend (implements MailBackend), ManageSieve client
 │  ├─ tern-smtp/      # SMTP submission + outbox
 │  ├─ tern-pgp/       # gpg subprocess wrapper
 │  ├─ tern-config/    # config file parsing and validation
 │  ├─ tern-app/       # UI-agnostic facade: commands, events, view models
-│  ├─ tern-ffi/       # cxx bridge over tern-app (staticlib for C++)
-│  └─ tern-gtk/       # (later) GTK4/libadwaita/Relm4 frontend (binary: `tern-gtk`)
+│  └─ tern-ffi/       # cxx bridge over tern-app (staticlib for C++)
 ├─ frontends/
 │  └─ qt/             # C++/Qt Widgets app (binary: `tern`)
 └─ ARCHITECTURE.md
 ```
 
 **Frontend rule:** frontends talk **only to `tern-app`** (the Qt frontend
-through `tern-ffi`), never to `tern-core` or the backends directly. With two
-frontends planned, this keeps the second one cheap: it wraps the same API.
+through `tern-ffi`), never to `tern-core` or the backends directly.
 
 `tern-app` API design. These rules keep it easy to bridge to C++:
 - **Commands in, events out.** The frontend sends commands (`OpenProfile`,
@@ -137,17 +134,14 @@ frontends planned, this keeps the second one cheap: it wraps the same API.
 - **Windowed list models.** Message lists are read by index range
   (`rows(folder, offset, count)`). Changes are announced as a full reset with the new row count (inserted, removed and updated ranges may come later). This maps directly onto Qt's
   `QAbstractItemModel`/`QAbstractTableModel` (with `canFetchMore`/`fetchMore`)
-  and later onto GTK's `gio::ListModel`.
 - **Shared rendering policy.** `tern-app` decides what is shown: sanitized HTML,
   whether remote content is allowed, the plain-text alternative and
-  decryption/signature status. Each frontend's web view only enforces it (§10),
-  so both frontends behave the same.
+  decryption/signature status. The frontend's web view only enforces it (§10).
 - **Threading:** `tern-app` owns a tokio runtime on its own threads. Events are
   delivered through a callback that the frontend registers.
   - **Qt:** the callback only posts the event to the GUI thread with
     `QMetaObject::invokeMethod(..., Qt::QueuedConnection)`. Qt objects are never
     touched from Rust threads.
-  - **GTK (later):** the frontend drains a channel on the `glib` main loop.
 
 **Build:**
 - CMake is the top-level build. [Corrosion](https://github.com/corrosion-rs/corrosion)
@@ -294,8 +288,7 @@ SQLite.
   - pending offline operations (the queue described in §9)
 - **Garbage collection:** a blob that no folder references any more is deleted
   after a grace period.
-- **Not Maildir:** compression and deduplication don't fit Maildir. A
-  `tern export --maildir` or `--mbox` command can come later for interoperability.
+- **Not Maildir:** compression and deduplication don't fit Maildir. `tern export --maildir` or `--mbox` writes a copy for other programs.
 
 ### Filesystem considerations
 
@@ -324,7 +317,7 @@ SQLite.
 user action is applied locally first, put into a queue and replayed against the
 server.
 
-- **IMAP extensions** we use when the server offers them: `IDLE`, `CONDSTORE`, `UIDPLUS`, `MOVE`, `SPECIAL-USE`, `LIST-STATUS` (one request per poll instead of one `SELECT` per folder; needs `CONDSTORE` too) and `COMPRESS=DEFLATE`. We fall back gracefully on servers without them. Not used yet: `QRESYNC`, `ESEARCH`.
+- **IMAP extensions** we use when the server offers them: `IDLE`, `CONDSTORE`, `UIDPLUS`, `MOVE`, `SPECIAL-USE`, `LIST-STATUS` (one request per poll instead of one `SELECT` per folder; needs `CONDSTORE` too) and `COMPRESS=DEFLATE`. We fall back gracefully on servers without them. Not used: `QRESYNC` and `ESEARCH`, which would save little.
 - **Sync strategy per folder:**
   1. Check UIDVALIDITY. If it changed, drop the folder's index and resync.
   2. Find new and expunged messages by comparing UID lists, only if the message count or UIDNEXT changed. Use CONDSTORE for flag changes; without it, fetch all flags.
@@ -368,10 +361,6 @@ server.
   - an overridden `QWebEnginePage::acceptNavigationRequest` that passes links to
     `QDesktopServices::openUrl`
   - Chromium's sandbox left enabled
-- **GTK (WebKitGTK 6, later)** enforces it with `enable-javascript = false`, a
-  `UserContentFilterStore` rule blocking `http(s)`, a registered URI scheme,
-  and the `decide-policy` signal for navigation. WebKit's bubblewrap sandbox
-  stays on.
 - **Compose:** three editor modes, switchable while writing, default set in
   the config: plain text (`format=flowed`), Markdown (sent as
   multipart/alternative: the Markdown source as text/plain plus the rendered
@@ -401,18 +390,17 @@ duplicating any of that.
 - **Subject:** sent inside the encrypted part (RFC 9788 header protection); servers see `[...]`. Can be turned off (`pgp.encrypt_subject`).
 - **Key lookup:** recipient keys come from the local keyring. WKD lookup
   (`gpg --locate-keys`) is optional. Autocrypt is postponed.
-- **S/MIME:** postponed. If we add it later, it would go through `gpgsm` in the
-  same way.
+- **S/MIME:** next, through `gpgsm` in the same way.
 
-## 12. JMAP: postponed
+## 12. JMAP: next
 
-**Decision:** Postpone JMAP until we have a test server. Keep the
-`MailBackend` trait shaped so JMAP fits in later.
+**Decision:** JMAP comes after IMAP, as a second implementation of the
+`MailBackend` trait.
 
 - The local store must not assume IMAP semantics everywhere. For example, a
   message can belong to several mailboxes in JMAP, which the content-hash blob
   design (§8) already supports.
-- **Test server:** a local Stalwart container (Docker) when we get to it.
+- **Test server:** a local Stalwart container (Docker) in `testenv/`.
 
 ## 13. Search
 
@@ -434,15 +422,15 @@ duplicating any of that.
 
 ## Open questions
 
-- [ ] Final project name, then check crates.io, Flathub and GitHub for conflicts.
+- [x] Project name: **Tern**, with the id `fr.karlsen.Tern` (desktop file, icon, D-Bus). The reversed domain keeps it unique, whatever else is called Tern.
 - [x] License: MIT OR Apache-2.0 (Rust convention; lets the crates be reused). All
       dependencies are permissive, and Qt is LGPLv3 (dynamically linked).
 - [x] OAuth2 (Gmail, Microsoft 365): `[oauth2]` in the account file, tokens in the Secret Service (§5).
 - [ ] A registration of Tern's own with Google and Microsoft, so that users don't need a client id.
 - [x] Notifications: the freedesktop notification spec over D-Bus, sent from
-      `tern-app` (shared by both frontends). Configured per key in tern.toml,
+      `tern-app`. Configured per key in tern.toml,
       profile.toml or an account file (`[notifications]`), with a folder list
       per account (default INBOX). The sound comes from the freedesktop sound
       theme (`message-new-email`) and is played by the frontend (libcanberra
       in Qt), because many notification servers don't play sounds.
-- [ ] Sieve (ManageSieve) for server-side filters?
+- [x] Sieve for server-side filters: `[sieve]` in the account file, scripts edited as text through ManageSieve (RFC 5804). A form for simple rules may come later; it would have to understand scripts written by others.

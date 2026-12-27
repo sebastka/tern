@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod blobs;
+pub mod export;
 pub mod headers;
 pub mod lock;
 pub mod model;

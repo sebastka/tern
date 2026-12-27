@@ -15,6 +15,8 @@ pub struct Dirty {
     pub folders: BTreeSet<(String, i64)>,
     /// Accounts whose full-text index changed.
     pub search: BTreeSet<String>,
+    /// Accounts with new snippets.
+    pub snippets: BTreeSet<String>,
     /// (account, folder label) → (done, total)
     pub progress: BTreeMap<(String, String), (u32, u32)>,
     pub bodies: Vec<MessageKey>,
@@ -62,6 +64,13 @@ impl Hub {
     pub fn search_dirty(&self, account: &str) {
         self.with(|d| {
             d.search.insert(account.to_owned());
+        });
+    }
+
+    /// Rows of the message list have a snippet now.
+    pub fn snippets_dirty(&self, account: &str) {
+        self.with(|d| {
+            d.snippets.insert(account.to_owned());
         });
     }
 

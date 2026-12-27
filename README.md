@@ -5,10 +5,9 @@
 > [!NOTE]
 > This project was created with [Anthropic Claude Opus 5.5](https://www.anthropic.com/claude).
 
-A desktop mail client that only speaks standard protocols (IMAP, SMTP), keeps
+A desktop mail client that only speaks standard protocols (IMAP, SMTP, ManageSieve), keeps
 a full offline copy of your mail, is configured through TOML files only, and
-uses the system `gpg` for OpenPGP. The core is Rust; the first frontend is
-C++/Qt 6 Widgets.
+uses the system `gpg` for OpenPGP. The core is Rust, the frontend C++/Qt 6 Widgets.
 
 - Design: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Implementation decisions and known limitations: [DECISIONS.md](DECISIONS.md)
@@ -97,6 +96,8 @@ username = "me@posteo.de"
 password.keyring = "service=mail account=posteo"
 save_to_sent = true                 # false if the server files sent mail itself (Gmail)
 
+[sieve]                             # optional: edit the server's mail filters (see below)
+
 [pgp]                               # optional, overrides profile.toml
 key = "0xDEADBEEFCAFEBABE"            # 16-digit long key id or 40-digit fingerprint, no spaces
 sign_by_default = false
@@ -157,6 +158,21 @@ and no secret signing key when `sign_by_default = true`. Encrypted mail also
 goes to your own key, so you can read your sent copies.
 
 With `encrypt_subject`, the real subject of an encrypted message is inside the encrypted part (RFC 9788), and servers only see `[...]`. So does a recipient whose mail program doesn't know this; Thunderbird does. Sender, recipients and date stay readable: they are needed for delivery. Replies to encrypted mail always protect the subject, whatever the setting. When reading, the message list shows `[...]` until you open the message; the real subject is kept in memory only, so the search doesn't find it.
+
+### Server filters (Sieve)
+
+Many mail servers can sort incoming mail themselves, with a script in the [Sieve](https://en.wikipedia.org/wiki/Sieve_(mail_filtering_language)) language. The filters work for every device and also while Tern is closed. An account with a `[sieve]` section can edit them in *Tools → Server Filters*. The section may stay empty; everything in it has a default:
+
+```toml
+[sieve]
+host = "posteo.de"                  # default: the IMAP host
+port = 4190
+tls = "starttls"                    # starttls (the standard) | implicit | insecure-plaintext
+username = "me@posteo.de"           # default: the IMAP user name
+password.command = "pass show …"    # default: the IMAP password or [oauth2] sign-in
+```
+
+A server can hold several scripts, but runs only the active one. The server checks a script when it is saved and refuses one with errors; Tern then marks the line. If you also edit filters in your provider's webmail, note that it may only understand scripts it wrote itself. Gmail and Microsoft 365 don't offer this protocol.
 
 ### Gmail and Microsoft 365 (OAuth2)
 
@@ -249,9 +265,11 @@ sent_folder = "Sent"                # default for all profiles (top-level, above
 threaded = true
 prefer_plain_text = false           # open messages that have both in plain text (the Plain text button switches)
 layout = "classic"                  # classic: message below the list | wide: message to the right of it
+menu = "bar"                        # bar: menu bar | button: one menu button in the toolbar (F10)
 dark_html = false                   # darken HTML mail while the desktop uses a dark theme
 
 [ui.message_list]
+style = "table"                     # table: columns | cards: two lines per message, without `columns`
 # Left to right: flag, subject, from, to, correspondent, date, attachment, size.
 # "correspondent" is From, or To in Sent and Drafts folders.
 columns = ["flag", "subject", "correspondent", "date", "attachment"]   # not empty, no duplicates
@@ -280,6 +298,8 @@ sound = true                        # play the sound theme's "message-new-email"
 folders = ["INBOX"]                 # folders that notify; patterns, e.g. ["INBOX", "Lists/*"] or ["*"]
 exclude_folders = []                # folders that never notify (same patterns); they win over `folders`
 ```
+
+With `style = "cards"`, the first line has the sender and the date, the second the subject and the beginning of the text. That suits the wide layout, where a table cuts subjects off. Encrypted messages show no text. The week in the date sections ("Earlier this week", "Last week") starts on the day usual in your locale (`LC_TIME`).
 
 `folders` and `exclude_folders`, here and in `[sync]`, and `idle_folders` take folder patterns. Write `/` between
 levels whatever the server uses (Tern converts it to the server's separator,
@@ -379,6 +399,20 @@ While you write, Tern keeps a copy on disk every few seconds. If Tern or the com
 
 Drafts that will be encrypted are never stored in clear. If Encrypt is on, the account has `encrypt_when_possible`, or the message quotes encrypted mail, both copies are encrypted to your own key (`[pgp] key`). The subject is encrypted too; the recipients stay readable. Without a key, such a message can't be saved as a draft.
 
+## Exporting mail
+
+`tern export` copies the mail of a profile to a directory other mail programs can read, with folders and flags:
+
+```sh
+tern export --maildir ~/mail-export            # one Maildir per folder
+tern export --mbox ~/mail-export               # one mbox file (mboxrd) per folder
+tern export --mbox --profile work --account posteo ~/mail-export
+```
+
+The directory must be empty or new; the mail goes to `<directory>/<account>/<folder>`. The command only reads Tern's local copy: it needs no network and no valid configuration, and Tern may be running. Encrypted messages stay encrypted. Messages in the outbox and unsaved drafts aren't included. If some messages aren't downloaded yet, it says how many and exits with 1.
+
+Line endings become those of local files (LF). Characters that can't be in a file name are written as `%2F` and so on. Maildir has no place for labels (IMAP keywords); mbox keeps them in `X-Keywords`.
+
 ## Where data goes
 
 | What | Where |
@@ -413,6 +447,7 @@ the terminal.
 | T | Threaded / flat list |
 | Ctrl+U | View the message source (Ctrl+S in it: save as `.eml`) |
 | Ctrl+F | Search |
+| F10 | Open the menu (with `menu = "button"`) |
 | Ctrl+Q | Quit |
 
 Delete and the single-letter keys work while the message list has focus; Space, N and P also in the message. Messages can
@@ -424,7 +459,7 @@ with its default application; the arrow next to it offers *Save As*.
 `testenv/` has local mail servers in Docker:
 
 ```sh
-docker compose -f testenv/compose.yaml up -d   # Dovecot (IMAP) + Mailpit (SMTP)
+docker compose -f testenv/compose.yaml up -d   # Dovecot (IMAP, Sieve) + Mailpit (SMTP)
 testenv/seed.py demo                           # fill a test mailbox
 testenv/demo.sh                                # run Tern against it, isolated XDG dirs
 ```
@@ -433,7 +468,7 @@ The integration tests use the same servers:
 
 ```sh
 TERN_TEST_IMAP=127.0.0.1:31143 TERN_TEST_SMTP=127.0.0.1:1025 \
-TERN_TEST_MAILPIT_API=127.0.0.1:8025 cargo test --workspace
+TERN_TEST_SIEVE=127.0.0.1:34190 TERN_TEST_MAILPIT_API=127.0.0.1:8025 cargo test --workspace
 ```
 
 Without these variables, the server tests skip themselves.

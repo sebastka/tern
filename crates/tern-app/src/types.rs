@@ -1,6 +1,6 @@
 //! Plain data crossing the frontend boundary (ARCHITECTURE.md §4): owned
-//! strings, integers, vectors and simple enums only, so `cxx` (and later
-//! gtk-rs) can map them directly.
+//! strings, integers, vectors and simple enums only, so `cxx` can map them
+//! directly.
 
 use serde::{Deserialize, Serialize};
 
@@ -83,7 +83,7 @@ impl ListFilter {
 pub enum DateGroup {
     Today,
     Yesterday,
-    /// Earlier this week (weeks start on Monday).
+    /// Earlier this week (see `App::set_week_start`).
     ThisWeek,
     LastWeek,
     /// A calendar month: `year` and `month` of [`ListGroup`].
@@ -109,6 +109,8 @@ pub struct ListLayout {
     /// May be a column that isn't shown.
     pub sort_by: ListColumn,
     pub descending: bool,
+    /// Two lines per message instead of columns.
+    pub cards: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +132,9 @@ pub struct MessageRow {
     pub forwarded: bool,
     pub has_attachments: bool,
     pub encrypted: bool,
+    /// The beginning of the text. Only with `ListLayout::cards`, and empty
+    /// until it is known (then `Event::RowsChanged`).
+    pub snippet: String,
     pub size: u32,
     /// In the Drafts folder.
     pub draft: bool,
@@ -329,6 +334,8 @@ pub struct AccountInfo {
     pub has_pgp_key: bool,
     /// An archive folder pattern is configured.
     pub can_archive: bool,
+    /// Has `[sieve]`: filters on the server can be edited.
+    pub has_sieve: bool,
     pub compose_format: BodyFormat,
 }
 
@@ -344,6 +351,69 @@ pub enum AccountState {
     SignIn,
 }
 
+/// What to do with the filter scripts on the mail server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SieveAction {
+    List,
+    Open {
+        name: String,
+    },
+    /// Only have the server look for errors.
+    Check {
+        script: String,
+    },
+    Save {
+        name: String,
+        script: String,
+        /// The text it was opened with, `None` for a new script. If the
+        /// server has something else, the outcome is `Conflict`.
+        original: Option<String>,
+        /// Save in any case.
+        overwrite: bool,
+    },
+    /// Run this script (only one can run), or none.
+    Activate {
+        name: Option<String>,
+    },
+    Delete {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SieveOutcome {
+    #[default]
+    Done,
+    /// The server said no, usually because the script has an error.
+    Refused,
+    /// Not saved: the script on the server isn't the one that was opened.
+    Conflict,
+    /// Couldn't connect or log in, or got an unexpected answer.
+    Failed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SieveReply {
+    pub request: u64,
+    pub outcome: SieveOutcome,
+    /// The error, or the server's warnings about a script.
+    pub message: String,
+    /// Line of the script `message` is about; 0 if unknown.
+    pub line: u32,
+    /// All scripts, after the action. Empty if the outcome is `Failed`.
+    pub scripts: Vec<SieveScript>,
+    /// Result of `SieveAction::Open`.
+    pub script: String,
+    /// Sieve extensions the server has (`fileinto`, `vacation`...).
+    pub extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SieveScript {
+    pub name: String,
+    pub active: bool,
+}
+
 /// Events delivered to the frontend through the registered callback, on a
 /// runtime thread. Frontends must hop to their UI thread before acting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +424,8 @@ pub enum Event {
     ListChanged {
         count: u32,
     },
+    /// Same messages in the same order, but `list_rows` has new details.
+    RowsChanged,
     /// Result of `open_message`.
     MessageLoaded(MessageView),
     /// Open this draft in a composer: the result of `prepare_reply` or
@@ -388,6 +460,8 @@ pub enum Event {
         error: String,
         message: Option<MessageKey>,
     },
+    /// Result of `sieve`.
+    SieveReply(SieveReply),
     /// An outgoing message was sent (`ok`) or failed.
     SendResult {
         ok: bool,

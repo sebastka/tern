@@ -4,6 +4,7 @@
 #include "delegates.h"
 #include "messagelistmodel.h"
 #include "messageview.h"
+#include "sievewindow.h"
 #include "sound.h"
 #include "sourcewindow.h"
 
@@ -64,6 +65,8 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     m_listModel = new MessageListModel(this);
     m_list = new QTreeView(this);
     m_list->setModel(m_listModel);
+    m_tableDelegate = m_list->itemDelegate();
+    m_cardDelegate = new CardDelegate(m_listModel, m_list);
     m_list->setFrameShape(QFrame::NoFrame);
     m_list->setRootIsDecorated(false);
     m_list->setUniformRowHeights(true);
@@ -133,10 +136,12 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     createActions();
     restoreState();
     applyListLayout();
+    applyMenuStyle();
 
     EventBridge *b = bridge();
     connect(b, &EventBridge::folderTreeChanged, this, &MainWindow::refreshFolders);
     connect(b, &EventBridge::listChanged, this, &MainWindow::listChanged);
+    connect(b, &EventBridge::rowsChanged, m_listModel, &MessageListModel::refreshRows);
     connect(b, &EventBridge::messageLoaded, this, &MainWindow::messageLoaded);
     connect(b, &EventBridge::composeReady, this, [this](const std::shared_ptr<ffi::Draft> &d) { openDraft(*d); });
     connect(b, &EventBridge::accountStatus, this, &MainWindow::accountStatus);
@@ -203,7 +208,11 @@ void MainWindow::createActions()
                            [this] { markRead(true); });
     m_markUnreadAct = action(QStringLiteral("mail-mark-unread"), tr("Mark as Unread"),
                              QKeySequence(Qt::SHIFT | Qt::Key_M), [this] { markRead(false); });
-    m_flagAct = action(QStringLiteral("flag"), tr("Toggle Flag"), QKeySequence(Qt::Key_S), &MainWindow::toggleFlag);
+    m_flagAct = action(QStringLiteral("mail-mark-important"), tr("Toggle Flag"), QKeySequence(Qt::Key_S),
+                       &MainWindow::toggleFlag);
+    if (!QIcon::hasThemeIcon(QStringLiteral("mail-mark-important")))
+        m_flagAct->setIcon(QIcon::fromTheme(QStringLiteral("flag")));
+    m_filtersAct = action(QStringLiteral("view-filter"), tr("Server Filters…"), {}, &MainWindow::editFilters);
     m_threadedAct = action(QStringLiteral("view-list-tree"), tr("Threaded View"), QKeySequence(Qt::Key_T), [this] {
         m_threaded = m_threadedAct->isChecked();
         reopenList();
@@ -249,6 +258,10 @@ void MainWindow::createActions()
     tb->addAction(m_archiveAct);
     tb->addAction(m_deleteAct);
     tb->addAction(m_flagAct);
+    // Text only on what starts or answers a message; the others are known by
+    // their icon and have a tooltip. (Icons without a theme fall back to text.)
+    for (QAction *a : {sync, m_replyAllAct, m_forwardAct, m_archiveAct, m_deleteAct, m_flagAct})
+        a->setPriority(QAction::LowPriority);
 
     m_search = new QLineEdit(this);
     m_search->setPlaceholderText(tr("Search messages…"));
@@ -267,6 +280,7 @@ void MainWindow::createActions()
         auto *a = new QAction(QIcon::fromTheme(icon), text, this);
         a->setCheckable(true);
         a->setToolTip(tip);
+        a->setPriority(QAction::LowPriority);
         connect(a, &QAction::toggled, this, [this, field](bool on) {
             m_filter.*field = on;
             reopenList();
@@ -280,6 +294,7 @@ void MainWindow::createActions()
            &ffi::ListFilter::attachments);
     m_allFoldersAct = new QAction(QIcon::fromTheme(QStringLiteral("folder")), tr("All Folders"), this);
     m_allFoldersAct->setCheckable(true);
+    m_allFoldersAct->setPriority(QAction::LowPriority);
     m_allFoldersAct->setToolTip(tr("Search all folders of the account, not only this one"));
     connect(m_allFoldersAct, &QAction::toggled, this, [this] {
         if (!m_search->text().isEmpty())
@@ -317,6 +332,8 @@ void MainWindow::createActions()
     msg->addAction(m_deleteAct);
     msg->addSeparator();
     msg->addAction(m_sourceAct);
+    QMenu *tools = menuBar()->addMenu(tr("&Tools"));
+    tools->addAction(m_filtersAct);
     QMenu *help = menuBar()->addMenu(tr("&Help"));
     help->addAction(tr("Configuration Problems…"), this, &MainWindow::showConfigIssues);
     help->addAction(tr("About Tern"), this, [this] {
@@ -326,6 +343,34 @@ void MainWindow::createActions()
                                .arg(QStringLiteral(TERN_VERSION)));
     });
 
+    // The same menus behind a button, at the end of the toolbar.
+    auto *menu = new QMenu(this);
+    for (QMenu *m : {file, view, msg, tools, help}) {
+        menu->addMenu(m);
+        // A hidden menu bar doesn't deliver shortcuts. Those of single keys
+        // belong to the list and the message, and stay there.
+        for (QAction *a : m->actions())
+            if (a->shortcutContext() == Qt::WindowShortcut)
+                addAction(a);
+    }
+    auto *menuButton = new QToolButton(this);
+    menuButton->setIcon(QIcon::fromTheme(QStringLiteral("application-menu"),
+                                         QIcon::fromTheme(QStringLiteral("open-menu-symbolic"))));
+    menuButton->setText(menuButton->icon().isNull() ? QStringLiteral("☰") : tr("Menu"));
+    menuButton->setToolTip(tr("Menu (F10)"));
+    menuButton->setPopupMode(QToolButton::InstantPopup);
+    menuButton->setMenu(menu);
+    if (!menuButton->icon().isNull())
+        menuButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_menuButtonAct = tb->addWidget(menuButton);
+    auto *openMenu = new QAction(this);
+    openMenu->setShortcut(QKeySequence(Qt::Key_F10));
+    connect(openMenu, &QAction::triggered, menuButton, [this, menuButton] {
+        if (m_menuButtonAct->isVisible())
+            menuButton->showMenu();
+    });
+    addAction(openMenu);
+
     m_list->setContextMenuPolicy(Qt::ActionsContextMenu);
     for (QAction *a : {m_editDraftAct, m_replyAct, m_replyAllAct, m_forwardAct})
         m_list->addAction(a);
@@ -333,6 +378,13 @@ void MainWindow::createActions()
     sep->setSeparator(true);
     m_list->addAction(sep);
     m_list->addAction(m_sourceAct);
+}
+
+void MainWindow::applyMenuStyle()
+{
+    const bool button = core().menu_button();
+    m_menuButtonAct->setVisible(button);
+    menuBar()->setVisible(!button);
 }
 
 void MainWindow::restoreState()
@@ -417,7 +469,10 @@ bool MainWindow::applyListLayout()
         columns << c;
     const auto order = layout.descending ? Qt::DescendingOrder : Qt::AscendingOrder;
     const bool wide = core().wide_layout();
-    const bool sameColumns = m_layoutApplied && wide == m_wide && columns == m_listModel->columns();
+    if (layout.cards)
+        columns = {C::Subject};
+    const bool sameColumns = m_layoutApplied && wide == m_wide && layout.cards == m_cards
+                             && columns == m_listModel->columns();
     if (sameColumns && layout.sort_by == m_sortBy && order == m_sortOrder)
         return false;
 
@@ -433,6 +488,9 @@ bool MainWindow::applyListLayout()
             m_vsplit->setOrientation(wide ? Qt::Horizontal : Qt::Vertical);
             m_wide = wide;
         }
+        m_cards = layout.cards;
+        m_list->setItemDelegate(m_cards ? m_cardDelegate : m_tableDelegate);
+        h->setVisible(!m_cards);
         m_listModel->setColumns(columns);
         for (int i = 0; i < columns.size(); ++i) {
             switch (columns[i]) {
@@ -866,6 +924,28 @@ void MainWindow::viewSource()
     showMessageSource(this, key, r ? r->subject : QString());
 }
 
+void MainWindow::editFilters()
+{
+    for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (qobject_cast<SieveWindow *>(w)) {
+            w->raise();
+            w->activateWindow();
+            return;
+        }
+    }
+    QList<std::pair<QString, QString>> accounts;
+    for (const auto &a : core().accounts())
+        if (a.has_sieve)
+            accounts << std::pair{qs(a.id), qs(a.name)};
+    if (accounts.isEmpty()) {
+        QMessageBox::information(this, tr("Server Filters"),
+                                 tr("Filters (Sieve scripts) run on the mail server, if it offers ManageSieve.\n\n"
+                                    "To edit them here, add an empty [sieve] section to the account's file."));
+        return;
+    }
+    (new SieveWindow(accounts, m_folder.account))->show();
+}
+
 void MainWindow::deleteSelected()
 {
     const auto keys = toFfi(selectedKeys());
@@ -968,6 +1048,7 @@ void MainWindow::configChanged(const QStringList &issues)
     // New columns or sort order: the core sorts when the list is opened.
     if (applyListLayout() && !m_folder.account.isEmpty())
         reopenList();
+    applyMenuStyle();
     m_view->applyColorScheme();
     updateActions();
     m_issues = issues;

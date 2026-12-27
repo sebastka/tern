@@ -51,6 +51,14 @@ void MessageListModel::reload(quint32 count)
     endResetModel();
 }
 
+void MessageListModel::refreshRows()
+{
+    m_pages.clear();
+    m_pageOrder.clear();
+    if (rowCount() > 0)
+        Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
+}
+
 static QString groupLabel(const ffi::ListGroup &g)
 {
     switch (g.kind) {
@@ -120,7 +128,7 @@ const Row *MessageListModel::rowAt(int viewRow) const
         for (const auto &r : fetched) {
             rows << Row{Key::from(r.key), r.depth,     r.thread_size, r.date,        qs(r.from),
                         qs(r.to),         qs(r.subject), r.unread,    r.flagged,     r.answered,
-                        r.forwarded,      r.has_attachments, r.encrypted, r.size, r.draft, qs(r.folder)};
+                        r.forwarded,      r.has_attachments, r.encrypted, qs(r.snippet), r.size, r.draft, qs(r.folder)};
         }
         if (m_pageOrder.size() >= MaxPages)
             m_pages.remove(m_pageOrder.takeFirst());
@@ -163,6 +171,8 @@ static QString formatDate(qint64 ts, bool sectioned)
     return locale.toString(dt.date(), QLocale::ShortFormat);
 }
 
+QString MessageListModel::dateText(const Row &r) const { return formatDate(r.date, !m_headers.isEmpty()); }
+
 QVariant MessageListModel::data(const QModelIndex &index, int role) const
 {
     if (coreIndex(index.row()) < 0) {
@@ -204,13 +214,13 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
             return s;
         }
         case Column::Correspondent:
-            return m_showRecipients ? r->to : r->from;
+            return correspondent(*r);
         case Column::From:
             return r->from;
         case Column::To:
             return r->to;
         case Column::Date:
-            return formatDate(r->date, !m_headers.isEmpty());
+            return dateText(*r);
         case Column::Size:
             return QLocale().formattedDataSize(r->size, 0);
         case Column::Flag:

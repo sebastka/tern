@@ -2,6 +2,7 @@
 #   docker compose -f testenv/compose.yaml up -d
 # IMAP: 127.0.0.1:31143 (plain/STARTTLS), 31993 (TLS, self-signed)
 #       any username, password "pass"
+# ManageSieve: 127.0.0.1:34190 (plain/STARTTLS), same users
 # SMTP: 127.0.0.1:1025 (Mailpit, accepts any credentials); web UI on :8025
 ---
 name: tern-testenv
@@ -13,6 +14,7 @@ services:
     ports:
       - 127.0.0.1:31143:31143
       - 127.0.0.1:31993:31993
+      - 127.0.0.1:34190:34190
     volumes:
       - ./dovecot/tern-test.conf:/etc/dovecot/conf.d/tern-test.conf:ro
   mailpit:

@@ -49,6 +49,7 @@ jobs:
       - name: Tests (unit, gpg, IMAP, SMTP, end-to-end)
         env:
           TERN_TEST_IMAP: 127.0.0.1:31143
+          TERN_TEST_SIEVE: 127.0.0.1:34190
           TERN_TEST_SMTP: 127.0.0.1:1025
           TERN_TEST_MAILPIT_API: 127.0.0.1:8025
         run: cargo test --workspace --locked

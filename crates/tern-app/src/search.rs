@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use mail_parser::decoders::html::html_to_text;
-use mail_parser::{MessageParser, MimeHeaders, PartType};
+use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
 use regex::Regex;
 use tantivy::collector::DocSetCollector;
 use tantivy::directory::MmapDirectory;
@@ -194,6 +194,16 @@ impl BodyIndex {
     }
 }
 
+/// PGP/MIME, at any level.
+pub(crate) fn is_encrypted(msg: &Message<'_>) -> bool {
+    msg.parts.iter().any(|p| {
+        p.content_type().is_some_and(|c| {
+            c.ctype().eq_ignore_ascii_case("multipart")
+                && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("encrypted"))
+        })
+    })
+}
+
 /// What is searched in a message: subject, people and text, so that the words
 /// of a query may be spread over them. For encrypted mail only the headers.
 fn indexed_text(raw: &[u8]) -> String {
@@ -205,13 +215,7 @@ fn indexed_text(raw: &[u8]) -> String {
             out.push_str(s);
         }
     }
-    let encrypted = msg.parts.iter().any(|p| {
-        p.content_type().is_some_and(|c| {
-            c.ctype().eq_ignore_ascii_case("multipart")
-                && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("encrypted"))
-        })
-    });
-    if encrypted {
+    if is_encrypted(&msg) {
         return out;
     }
     let mut parts: Vec<_> = msg.text_body.iter().chain(&msg.html_body).copied().collect();
@@ -238,7 +242,7 @@ fn indexed_text(raw: &[u8]) -> String {
 
 /// The text of an HTML part. Layout doesn't matter here, but words in
 /// neighboring blocks and table cells must not run together.
-fn html_words(html: &str) -> String {
+pub(crate) fn html_words(html: &str) -> String {
     static BLOCK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)</?(?:td|th|tr|div|p|li|h[1-6]|table|blockquote|br|hr)\b").expect("valid"));
     // The end of the head may be left out; its text isn't shown.

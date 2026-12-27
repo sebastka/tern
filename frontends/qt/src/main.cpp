@@ -8,6 +8,7 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QIcon>
+#include <QLocale>
 #include <QMessageBox>
 
 #include <algorithm>
@@ -41,8 +42,50 @@ static void setChromiumFlags(const tern::ffi::StartupSettings &settings)
     qputenv("QTWEBENGINE_CHROMIUM_FLAGS", flags.join(' '));
 }
 
+// `tern export`: no window, so it also works without a desktop session.
+static int exportMail(int argc, char *argv[])
+{
+    QCoreApplication app(argc, argv);
+    QCoreApplication::setApplicationName(QStringLiteral("tern"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(TERN_VERSION));
+    QCommandLineParser parser;
+    parser.setApplicationDescription(
+        QStringLiteral("Copies the downloaded mail to <directory>/<account>/. The directory must be empty or new.\n"
+                       "Encrypted mail stays encrypted. Exit code: 0 all exported, 1 some messages aren't downloaded "
+                       "yet, 2 error."));
+    parser.addHelpOption();
+    const QCommandLineOption maildir(QStringLiteral("maildir"), QStringLiteral("One Maildir per folder."));
+    const QCommandLineOption mbox(QStringLiteral("mbox"), QStringLiteral("One mbox file (mboxrd) per folder."));
+    const QCommandLineOption profile({QStringLiteral("p"), QStringLiteral("profile")},
+                                     QStringLiteral("The profile to export, if there are several."),
+                                     QStringLiteral("name"));
+    const QCommandLineOption account({QStringLiteral("a"), QStringLiteral("account")},
+                                     QStringLiteral("Only this account (its file name without .toml). Can be repeated."),
+                                     QStringLiteral("id"));
+    parser.addOptions({maildir, mbox, profile, account});
+    parser.addPositionalArgument(QStringLiteral("export"), QString(), QStringLiteral("export"));
+    parser.addPositionalArgument(QStringLiteral("directory"), QStringLiteral("Where to write."),
+                                 QStringLiteral("(--maildir | --mbox) <directory>"));
+    parser.process(app);
+    const QStringList args = parser.positionalArguments();
+    if (args.size() != 2 || parser.isSet(maildir) == parser.isSet(mbox)) {
+        qCritical("tern export: give one directory and either --maildir or --mbox (see tern export --help)");
+        return 2;
+    }
+    ffi::ExportOptions options{};
+    options.profile = rs(parser.value(profile));
+    for (const QString &a : parser.values(account))
+        options.accounts.push_back(rs(a));
+    options.maildir = parser.isSet(maildir);
+    options.target = rs(args.at(1));
+    return ffi::export_mail(options);
+}
+
 int main(int argc, char *argv[])
 {
+    if (argc > 1 && qstrcmp(argv[1], "export") == 0)
+        return exportMail(argc, argv);
+
     // Both must happen before the QApplication exists.
     setChromiumFlags(tern::ffi::startup_settings());
     registerUrlScheme();
@@ -57,7 +100,8 @@ int main(int argc, char *argv[])
                                                  QIcon(QStringLiteral(":/icons/fr.karlsen.Tern.svg"))));
 
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Tern mail client"));
+    parser.setApplicationDescription(QStringLiteral("Tern mail client\n\n"
+                                                    "tern export --help: copy your mail to Maildir or mbox."));
     parser.addHelpOption();
     parser.addVersionOption();
     QCommandLineOption profileOpt(QStringList{QStringLiteral("p"), QStringLiteral("profile")},
@@ -80,6 +124,7 @@ int main(int argc, char *argv[])
     struct Shutdown {
         ~Shutdown() { Core::shutdown(); }
     } shutdown;
+    core().set_week_start(static_cast<quint8>(QLocale().firstDayOfWeek()));
 
     const auto info = core().startup_info(rs(parser.value(profileOpt)));
     const QStringList profiles = qsl(info.profiles);

@@ -62,6 +62,8 @@ public:
 Q_SIGNALS:
     void folderTreeChanged();
     void listChanged(quint32 count);
+    // Same rows, but with new details.
+    void rowsChanged();
     void messageLoaded(std::shared_ptr<tern::ffi::MessageView> view);
     void composeReady(std::shared_ptr<tern::ffi::Draft> draft);
     void accountStatus(const QString &account, tern::AccountState state, const QString &text);
@@ -71,6 +73,7 @@ Q_SIGNALS:
     // `message` is the saved draft (invalid on error).
     void draftSaved(quint64 request, const QString &error, const tern::Key &message);
     void sendResult(bool ok, const QString &text);
+    void sieveReply(std::shared_ptr<tern::ffi::SieveReply> reply);
     void error(const QString &text);
     // Open this address in the user's browser.
     void openUrl(const QString &url);

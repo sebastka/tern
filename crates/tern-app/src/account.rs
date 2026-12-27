@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tern_config::{Account, Profile, TlsMode};
+use tern_config::secrets::SecretError;
+use tern_config::{Account, PasswordSource, Profile, TlsMode};
 use tern_core::backend::{BackendError, MailBackend, WaitOutcome};
 use tern_core::blobs::BlobStore;
 use tern_core::store::Store;
@@ -57,8 +58,12 @@ pub struct AccountRt {
     pub oauth: Option<Arc<OAuth>>,
     /// Full-text index; `None` if it can't be opened (only headers are searched).
     pub index: Option<BodyIndex>,
-    /// The store changed: update `index`.
+    /// The message list shows cards: keep snippets.
+    snippets: AtomicBool,
+    /// The store changed: update `index` and the snippets.
     index_wake: Notify,
+    /// Passwords already asked for, while they work.
+    passwords: tokio::sync::Mutex<Vec<(PasswordSource, String)>>,
     stopped: AtomicBool,
     /// Configured Sent folder (`sent_folder`, `/`-separated), resolved over
     /// account, profile and tern.toml. Kept current on config reloads.
@@ -70,6 +75,30 @@ pub struct AccountRt {
 impl AccountRt {
     pub fn request(&self, r: Request) {
         let _ = self.tx.send(r);
+    }
+
+    /// The password from `source`, which is asked only once: it may be a
+    /// prompt. IMAP, SMTP and Sieve often share one.
+    pub async fn password(&self, source: &PasswordSource) -> Result<String, SecretError> {
+        let mut known = self.passwords.lock().await;
+        if let Some((_, pw)) = known.iter().find(|(s, _)| s == source) {
+            return Ok(pw.clone());
+        }
+        let pw = tern_config::secrets::resolve(source).await?;
+        known.push((source.clone(), pw.clone()));
+        Ok(pw)
+    }
+
+    /// A login failed: ask again next time.
+    pub async fn forget_passwords(&self) {
+        self.passwords.lock().await.clear();
+    }
+
+    /// Does the message list show snippets? Builds missing ones.
+    pub fn use_snippets(&self, on: bool) {
+        if !self.snippets.swap(on, Ordering::Relaxed) && on {
+            self.index_wake.notify_one();
+        }
     }
 
     /// Server name of the configured Sent folder (levels joined with the
@@ -136,7 +165,7 @@ impl AccountRt {
     }
 }
 
-fn security(t: TlsMode) -> (Security, tern_smtp::Security) {
+pub fn security(t: TlsMode) -> (Security, tern_smtp::Security) {
     match t {
         TlsMode::Implicit => (Security::Implicit, tern_smtp::Security::Implicit),
         TlsMode::Starttls => (Security::StartTls, tern_smtp::Security::StartTls),
@@ -172,7 +201,9 @@ pub fn start(
         outbox,
         autosaves,
         index,
+        snippets: AtomicBool::new(false),
         index_wake: Notify::new(),
+        passwords: tokio::sync::Mutex::default(),
         stopped: AtomicBool::new(false),
         sent_folder: Mutex::new(None),
         tx: tx.clone(),
@@ -180,15 +211,7 @@ pub fn start(
     });
     let indexer = rt.spawn(update_index(acc.clone(), hub.clone()));
     acc.tasks.lock().expect("fresh mutex").push(indexer);
-    let worker = Worker {
-        acc: acc.clone(),
-        hub,
-        rx,
-        imap_password: None,
-        smtp_password: None,
-        idle: BTreeSet::new(),
-        rt: rt.clone(),
-    };
+    let worker = Worker { acc: acc.clone(), hub, rx, idle: BTreeSet::new(), rt: rt.clone() };
     let handle = rt.spawn(worker.run());
     acc.tasks.lock().expect("fresh mutex").push(handle);
     // Blob GC after things settled; unreferenced blobs older than a week.
@@ -230,6 +253,13 @@ async fn update_index(acc: Arc<AccountRt>, hub: Arc<Hub>) {
         acc.index_wake.notified().await;
         // More may follow at once.
         tokio::time::sleep(Duration::from_secs(1)).await;
+        if acc.snippets.load(Ordering::Relaxed) {
+            let (a, h) = (acc.clone(), hub.clone());
+            let update = move || crate::snippet::update(&a.store, &a.blobs, &a.stopped, || h.snippets_dirty(&a.id));
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(update).await {
+                warn!(account = %acc.id, "snippets: {e}");
+            }
+        }
         let a = acc.clone();
         let r = tokio::task::spawn_blocking(move || match &a.index {
             Some(index) => index.update(&a.store, &a.blobs, &a.stopped),
@@ -260,8 +290,6 @@ struct Worker {
     acc: Arc<AccountRt>,
     hub: Arc<Hub>,
     rx: mpsc::UnboundedReceiver<Request>,
-    imap_password: Option<String>,
-    smtp_password: Option<String>,
     /// Folders with an IDLE task.
     idle: BTreeSet<String>,
     rt: tokio::runtime::Handle,
@@ -347,8 +375,7 @@ impl Worker {
                 Err(Failure::NeedsUser(m)) => {
                     warn!(account = %self.acc.id, "{m}");
                     self.status(if self.acc.oauth.is_some() { AccountState::SignIn } else { AccountState::Error }, m);
-                    self.imap_password = None;
-                    self.smtp_password = None;
+                    self.acc.forget_passwords().await;
                     backend = None;
                     next_poll = Instant::now() + Duration::from_secs(3600);
                 }
@@ -366,16 +393,9 @@ impl Worker {
         let credentials = match (&c.password, &self.acc.oauth) {
             (None, Some(oauth)) => Credentials::OAuth(Arc::new(Source(oauth.clone()))),
             (None, None) => return Err(Failure::NeedsUser("no IMAP password configured".into())),
-            (Some(source), _) => {
-                let pw = match &self.imap_password {
-                    Some(pw) => pw.clone(),
-                    None => tern_config::secrets::resolve(source)
-                        .await
-                        .map_err(|e| Failure::NeedsUser(format!("IMAP password: {e}")))?,
-                };
-                self.imap_password = Some(pw.clone());
-                Credentials::Password(pw)
-            }
+            (Some(source), _) => Credentials::Password(
+                self.acc.password(source).await.map_err(|e| Failure::NeedsUser(format!("IMAP password: {e}")))?,
+            ),
         };
         Ok(ImapSettings {
             host: c.host.clone(),
@@ -404,18 +424,8 @@ impl Worker {
             };
             return Ok(settings(Source(oauth.clone()).token(rejected).await?, true));
         };
-        if self.smtp_password.is_none() {
-            // Same source as IMAP: don't ask twice.
-            let pw = if c.password == self.acc.config.config.imap.password && self.imap_password.is_some() {
-                self.imap_password.clone().unwrap_or_default()
-            } else {
-                tern_config::secrets::resolve(source)
-                    .await
-                    .map_err(|e| Failure::NeedsUser(format!("SMTP password: {e}")))?
-            };
-            self.smtp_password = Some(pw);
-        }
-        Ok(settings(self.smtp_password.clone().unwrap_or_default(), false))
+        let pw = self.acc.password(source).await.map_err(|e| Failure::NeedsUser(format!("SMTP password: {e}")))?;
+        Ok(settings(pw, false))
     }
 
     fn events(&self) -> impl Fn(SyncEvent) + Send + Sync + use<> {
