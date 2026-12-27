@@ -11,6 +11,7 @@ mod avatar;
 mod cache;
 pub mod compose;
 mod dbus;
+pub mod drafts;
 pub mod format;
 mod groups;
 mod hub;
@@ -113,6 +114,30 @@ struct Inner {
     cache: Mutex<cache::RenderCache>,
     current: Mutex<Option<MessageKey>>,
     remote_allowed: Mutex<HashSet<MessageKey>>,
+    drafts: Mutex<HashMap<String, OpenDraft>>,
+}
+
+/// What the core keeps about a draft while it is written.
+#[derive(Default)]
+struct OpenDraft {
+    /// Autosaves with a lower number are outdated: they run in the background
+    /// and may finish after a newer one, or after the draft was sent.
+    revision: u64,
+    /// Attachments of the message it was opened from.
+    held: Arc<drafts::Held>,
+    /// The blob of that message, to find them again after a crash.
+    source_blob: Option<String>,
+    /// The blob of the saved draft: message ids can be reused once another
+    /// client deleted it, and then name a different message.
+    saved_blob: Option<String>,
+    /// An autosave failed; the user was told once.
+    warned: bool,
+}
+
+/// Numbers for requests and autosaves, increasing.
+fn next_number() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -165,6 +190,7 @@ impl App {
             cache: Mutex::new(cache::RenderCache::default()),
             current: Mutex::new(None),
             remote_allowed: Mutex::new(HashSet::new()),
+            drafts: Mutex::new(HashMap::new()),
         });
         runtime.spawn(ticker(Arc::downgrade(&inner)));
         info!("Tern {} started", env!("CARGO_PKG_VERSION"));
@@ -267,6 +293,20 @@ impl App {
         inner.hub.emit(Event::ConfigChanged { issues });
         inner.hub.emit(Event::FolderTreeChanged);
         inner.check_keys();
+        for acc in inner.accounts() {
+            match acc.autosaves.list() {
+                Ok(ids) if !ids.is_empty() => {
+                    let inner = inner.clone();
+                    inner.rt.clone().spawn(async move {
+                        for id in ids {
+                            inner.recover_draft(&acc, &id).await;
+                        }
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => warn!("autosaved drafts: {e}"),
+            }
+        }
         Ok(())
     }
 
@@ -462,11 +502,10 @@ impl App {
     pub fn message_source(&self, key: &MessageKey) -> Option<MessageSource> {
         let acc = self.inner.account(&key.account)?;
         let m = acc.store.message(key.id).ok()??;
-        let Some(blob) = m.blob.as_deref() else {
+        let Some(raw) = acc.read_blob(m.blob.as_deref()).ok()? else {
             acc.request(Request::Body(key.id));
             return None;
         };
-        let raw = acc.blobs.get(blob).ok()?;
         let (text, lines) = source::classify(&raw);
         Some(MessageSource { file_name: source::file_name(&m.envelope.subject), raw, text, lines })
     }
@@ -542,6 +581,7 @@ impl App {
             let Some(acc) = inner.account(&key.account) else { return };
             let (fmt, sig) = inner.compose_settings(&key.account);
             let mut draft = compose::reply_template(&key, &r, mode, &acc.config.config.email, fmt, sig.as_ref());
+            draft.id = tern_smtp::mime::random_token();
             if inner.apply_pgp_defaults(&mut draft, r.encrypted) && !draft.encrypt {
                 draft.encrypt = inner.recipient_keys(&draft.to, &draft.cc, &draft.bcc).await.all_have_keys();
             }
@@ -556,6 +596,7 @@ impl App {
     pub fn new_draft(&self, account: &str) -> Draft {
         let (format, sig) = self.inner.compose_settings(account);
         let mut d = Draft {
+            id: tern_smtp::mime::random_token(),
             account: account.to_owned(),
             body: compose::new_body(format, sig.as_ref()),
             format,
@@ -587,8 +628,7 @@ impl App {
     /// whether the message could be built and queued, `Event::SendResult`
     /// later reports the SMTP outcome.
     pub fn send(&self, draft: Draft) -> u64 {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let request = next_number();
         let inner = self.inner.clone();
         self.inner.rt.spawn(async move {
             let error = inner.send(draft).await.err().unwrap_or_default();
@@ -597,12 +637,66 @@ impl App {
         request
     }
 
+    /// Keep a copy of a draft being written, so a crash doesn't lose it. In
+    /// the background, and quick enough to call every few seconds. The copy is
+    /// removed by `save_draft`, `send` and `close_draft`.
+    pub fn autosave_draft(&self, draft: Draft) {
+        let revision = next_number();
+        let inner = self.inner.clone();
+        self.inner.rt.spawn(async move {
+            if let Err(e) = inner.autosave(&draft, revision).await {
+                warn!("autosave: {e}");
+                let first = {
+                    let mut open = lock(&inner.drafts);
+                    open.get_mut(&draft.id).is_some_and(|o| !std::mem::replace(&mut o.warned, true))
+                };
+                if first {
+                    inner.hub.error(format!("The message you are writing is not being autosaved: {e}"));
+                }
+            }
+        });
+    }
+
+    /// Save a draft to the account's Drafts folder, replacing the version it
+    /// was opened from. The result arrives as `Event::DraftSaved` with the
+    /// returned request id.
+    pub fn save_draft(&self, draft: Draft) -> u64 {
+        let request = next_number();
+        let inner = self.inner.clone();
+        self.inner.rt.spawn(async move {
+            let (error, message) = match inner.save_draft(draft, request).await {
+                Ok(key) => (String::new(), Some(key)),
+                Err(e) => (e, None),
+            };
+            inner.hub.emit(Event::DraftSaved { request, error, message });
+        });
+        request
+    }
+
+    /// The composer of this draft was closed: forget its autosave.
+    pub fn close_draft(&self, id: &str) {
+        self.inner.close_draft(id);
+    }
+
+    /// Open a message of the Drafts folder in a composer; it arrives as
+    /// `Event::ComposeReady`.
+    pub fn edit_draft(&self, key: MessageKey) {
+        let inner = self.inner.clone();
+        self.inner.rt.spawn(async move {
+            match inner.edit_draft(&key).await {
+                Ok(d) => inner.hub.emit(Event::ComposeReady(d)),
+                Err(e) => inner.hub.error(format!("Cannot open the draft: {e}")),
+            }
+        });
+    }
+
     /// Stop all background work and release the profile.
     pub fn close_profile(&self) {
         let state = lock(&self.inner.profile).take();
         drop(state);
         *lock(&self.inner.list) = ListState::default();
         lock(&self.inner.cache).clear();
+        lock(&self.inner.drafts).clear();
     }
 }
 
@@ -615,12 +709,12 @@ impl Drop for App {
     }
 }
 
-/// Does the folder hold outgoing mail (Sent, Drafts or the configured Sent
-/// folder)? Same rule as the `sent`/`drafts` roles in the folder tree.
 fn person(a: &tern_core::Address) -> Person {
     Person { name: a.name.clone().unwrap_or_default(), email: a.email.clone() }
 }
 
+/// Does the folder hold outgoing mail (Sent, Drafts or the configured Sent
+/// folder)? Same rule as the `sent`/`drafts` roles in the folder tree.
 fn is_outgoing(acc: &AccountRt, folder: i64) -> bool {
     let Ok(Some(f)) = acc.store.folder(folder) else { return false };
     matches!(f.role, Some(tern_core::FolderRole::Sent | tern_core::FolderRole::Drafts))
@@ -899,7 +993,7 @@ impl Inner {
     async fn render(&self, key: &MessageKey) -> Option<Arc<Rendered>> {
         let acc = self.account(&key.account)?;
         let m = acc.store.message(key.id).ok()??;
-        let raw = acc.blobs.get(m.blob.as_deref()?).ok()?;
+        let raw = acc.read_blob(m.blob.as_deref()).ok()??;
         let sender = m.envelope.from.first().map(|a| a.email.clone()).unwrap_or_default();
         let allow_remote = lock(&self.remote_allowed).contains(key)
             || lock(&self.profile)
@@ -925,7 +1019,12 @@ impl Inner {
             return;
         };
         let base = format!("{URL_SCHEME}:/{}/{}", key.account, key.id);
-        if m.blob.is_none() {
+        // Also when the file is missing: it is then downloaded again.
+        let missing = match m.blob.as_deref() {
+            Some(b) => !acc.blobs.contains(b) && matches!(acc.read_blob(Some(b)), Ok(None)),
+            None => true,
+        };
+        if missing {
             acc.request(Request::Body(key.id));
             let e = &m.envelope;
             let list = |l: &[tern_core::Address]| l.iter().map(|a| a.display()).collect::<Vec<_>>().join(", ");
@@ -1183,31 +1282,271 @@ impl Inner {
         }
     }
 
-    async fn send(&self, draft: Draft) -> Result<(), String> {
-        let (acc, from, key) = {
+    /// The account a draft is written for, and its identity.
+    fn identity(&self, account: &str) -> Result<Identity, String> {
+        let (from, pgp) = {
             let p = lock(&self.profile);
             let profile = p.as_ref().and_then(|p| p.config.as_ref()).ok_or("no profile open")?;
-            let a = profile.account(&draft.account).ok_or("unknown account")?;
+            let a = profile.account(account).ok_or("unknown account")?;
             let from = tern_core::Address {
                 name: a.display_name(&profile.config).map(str::to_owned),
                 email: a.config.email.clone(),
             };
-            let key = a.pgp(&profile.config).map(|p| p.key.clone());
-            (a.id.clone(), from, key)
+            (from, a.pgp(&profile.config).cloned())
         };
         // Not inside the block above: `account()` takes the profile lock too.
-        let acc = self.account(&acc).ok_or("account not running")?;
-        let forwarded = match &draft.forward_message {
-            Some(k) => {
-                let m = acc.store.message(k.id).map_err(|e| e.to_string())?.ok_or("forwarded message not found")?;
-                let blob = m.blob.ok_or("the forwarded message is not downloaded yet")?;
-                Some(acc.blobs.get(&blob).map_err(|e| e.to_string())?)
-            }
-            None => None,
+        let acc = self.account(account).ok_or("account not running")?;
+        let encrypts = pgp.as_ref().is_some_and(|p| p.encrypt_when_possible);
+        Ok(Identity { acc, from, pgp_key: pgp.map(|p| p.key), encrypts })
+    }
+
+    /// The message a draft forwards, unless it is attached already.
+    fn forwarded(&self, draft: &Draft) -> Result<Option<drafts::Forwarded>, String> {
+        let Some(k) = draft.forward_message.as_ref().filter(|_| !draft.forward_attached) else { return Ok(None) };
+        // The account of the original, not of the sender.
+        let acc = self.account(&k.account).ok_or("the forwarded message's account is not running")?;
+        let m = acc.store.message(k.id).map_err(|e| e.to_string())?.ok_or("forwarded message not found")?;
+        let raw = acc.read_blob(m.blob.as_deref()).map_err(|e| e.to_string())?;
+        let Some(raw) = raw else {
+            acc.request(Request::Body(k.id));
+            return Err("the forwarded message is not downloaded yet; try again in a moment".into());
         };
+        Ok(Some(drafts::Forwarded { raw, message_id: m.envelope.message_id }))
+    }
+
+    fn held(&self, id: &str) -> Arc<drafts::Held> {
+        lock(&self.drafts).get(id).map(|o| o.held.clone()).unwrap_or_default()
+    }
+
+    /// The key a draft's stored copies must be encrypted to, if they must:
+    /// when the message will be encrypted, may still become so once it has
+    /// recipients (`encrypt_when_possible`), or quotes decrypted text.
+    fn draft_key<'a>(draft: &Draft, who: &'a Identity) -> Result<Option<&'a str>, String> {
+        if !(draft.encrypt || draft.encryption_required || who.encrypts) {
+            return Ok(None);
+        }
+        who.pgp_key.as_deref().map(Some).ok_or_else(|| {
+            "it is to be encrypted, but the account has no PGP key to encrypt the draft to (`[pgp]` in its configuration)"
+                .into()
+        })
+    }
+
+    async fn autosave(&self, draft: &Draft, revision: u64) -> Result<(), String> {
+        let (source_blob, saved_blob) = {
+            let mut open = lock(&self.drafts);
+            let o = open.entry(draft.id.clone()).or_default();
+            if o.revision > revision {
+                return Ok(());
+            }
+            (o.source_blob.clone(), o.saved_blob.clone())
+        };
+        let who = self.identity(&draft.account)?;
+        let key = match Self::draft_key(draft, &who) {
+            Ok(key) => key,
+            Err(e) => {
+                // An earlier autosave, from before Encrypt was on, is in clear.
+                self.drop_autosave(&draft.id, revision);
+                return Err(e);
+            }
+        };
+        let state = drafts::Autosave { draft: draft.clone(), source_blob, saved_blob };
+        let mut data = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
+        if let Some(key) = key {
+            data = self.gpg().encrypt(&data, &[], &[], None, Some(key)).await.map_err(|e| e.to_string())?;
+        }
+        // Under the lock: nothing may close the draft in the middle.
+        let mut open = lock(&self.drafts);
+        let o = open.entry(draft.id.clone()).or_default();
+        if o.revision > revision {
+            return Ok(());
+        }
+        o.revision = revision;
+        who.acc.autosaves.save(&draft.id, &data, key.is_some()).map_err(|e| e.to_string())?;
+        // The From account may have changed since the last one.
+        for other in self.accounts().iter().filter(|a| a.id != who.acc.id) {
+            other.autosaves.remove(&draft.id).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Forget the autosave if it is older than `revision`.
+    fn drop_autosave(&self, id: &str, revision: u64) {
+        let accounts = self.accounts();
+        let mut open = lock(&self.drafts);
+        let o = open.entry(id.to_owned()).or_default();
+        if o.revision > revision {
+            return;
+        }
+        o.revision = revision;
+        for acc in accounts {
+            if let Err(e) = acc.autosaves.remove(id) {
+                warn!("cannot remove autosaved draft {id}: {e}");
+            }
+        }
+    }
+
+    fn close_draft(&self, id: &str) {
+        self.drop_autosave(id, u64::MAX);
+        // The entry stays (an autosave may still be running); its attachments
+        // needn't.
+        if let Some(o) = lock(&self.drafts).get_mut(id) {
+            o.held = Arc::default();
+        }
+    }
+
+    async fn save_draft(&self, draft: Draft, revision: u64) -> Result<MessageKey, String> {
+        let who = self.identity(&draft.account)?;
+        let key = Self::draft_key(&draft, &who)?;
+        let forwarded = self.forwarded(&draft)?;
+        let held = self.held(&draft.id);
+        let raw = drafts::build(&draft, &who.from, &self.gpg(), &held, forwarded, key).await?;
+        let acc = &who.acc;
+        let (folder, id) = acc
+            .drafts_folder()
+            .and_then(|f| Ok((f, ops::append(&acc.store, &acc.blobs, f, &raw, Flags::DRAFT | Flags::SEEN)?)))
+            .map_err(|e| e.to_string())?;
+        let old_blob = {
+            let mut open = lock(&self.drafts);
+            let o = open.entry(draft.id.clone()).or_default();
+            o.saved_blob.replace(tern_core::blobs::hash(&raw))
+        };
+        self.drop_autosave(&draft.id, revision);
+        self.hub.folder_dirty(&acc.id, folder);
+        acc.request(Request::Replay);
+        if let Some(old) = &draft.draft_message {
+            self.remove_saved_draft(old, old_blob.as_deref());
+        }
+        Ok(MessageKey { account: acc.id.clone(), id })
+    }
+
+    /// Remove a draft that was sent or replaced from the Drafts folder. Best
+    /// effort: a leftover copy is harmless. `blob` is the content it must have:
+    /// a version written by another client meanwhile is left alone.
+    fn remove_saved_draft(&self, key: &MessageKey, blob: Option<&str>) {
+        let Some(acc) = self.account(&key.account) else { return };
+        let removed = acc.store.message(key.id).and_then(|m| {
+            let Some(m) = m.filter(|m| m.blob.is_some() && m.blob.as_deref() == blob && is_draft(&acc, m)) else {
+                return Ok(None);
+            };
+            ops::remove_permanently(&acc.store, &[m.id])?;
+            Ok(Some(m.folder_id))
+        });
+        match removed {
+            Ok(Some(folder)) => {
+                self.hub.folder_dirty(&acc.id, folder);
+                acc.request(Request::Replay);
+            }
+            Ok(None) => {}
+            Err(e) => self.hub.error(format!("The previous version of the draft was not removed: {e}")),
+        }
+    }
+
+    async fn edit_draft(&self, key: &MessageKey) -> Result<Draft, String> {
+        let acc = self.account(&key.account).ok_or("account not running")?;
+        let m = acc.store.message(key.id).map_err(|e| e.to_string())?.ok_or("message not found")?;
+        if !is_draft(&acc, &m) {
+            return Err("the message is not a draft".into());
+        }
+        let Some(raw) = acc.read_blob(m.blob.as_deref()).map_err(|e| e.to_string())? else {
+            acc.request(Request::Body(key.id));
+            return Err("it is not downloaded yet; try again in a moment".into());
+        };
+        let mut draft = self.open_draft(&acc, &raw, tern_smtp::mime::random_token()).await?;
+        draft.draft_message = Some(key.clone());
+        if let Some(o) = lock(&self.drafts).get_mut(&draft.id) {
+            o.saved_blob = m.blob;
+        }
+        Ok(draft)
+    }
+
+    /// Read a draft message and keep its attachments for the composer.
+    async fn open_draft(&self, acc: &AccountRt, raw: &[u8], id: String) -> Result<Draft, String> {
+        let opened = drafts::open(raw, &self.gpg()).await?;
+        let mut draft = opened.draft;
+        draft.id = id;
+        draft.account = acc.id.clone();
+        let find = |message_id: &str| {
+            let id = acc.store.message_by_message_id(message_id).ok().flatten()?;
+            Some(MessageKey { account: acc.id.clone(), id })
+        };
+        draft.reply_to_message = Some(draft.in_reply_to.as_str()).filter(|s| !s.is_empty()).and_then(find);
+        draft.forward_message = opened.forwarded_id.as_deref().and_then(find);
+        draft.forward_attached = true;
+        if !opened.by_tern {
+            // Another client's draft: this account's defaults, and what was
+            // encrypted stays encrypted.
+            self.apply_pgp_defaults(&mut draft, opened.was_encrypted);
+        }
+        let mut open = lock(&self.drafts);
+        let o = open.entry(draft.id.clone()).or_default();
+        o.held = Arc::new(opened.held);
+        o.source_blob = Some(tern_core::blobs::hash(raw));
+        Ok(draft)
+    }
+
+    /// Open an autosaved draft in a composer again (left by a crash, or
+    /// refused by the server). It stays on disk until the composer closes.
+    async fn recover_draft(&self, acc: &Arc<AccountRt>, id: &str) {
+        match self.load_autosave(acc, id).await {
+            Ok(mut d) => {
+                info!(account = %acc.id, "restoring an unsaved draft");
+                d.recovered = true;
+                self.hub.emit(Event::ComposeReady(d));
+            }
+            Err(e) => {
+                self.hub.error(format!("An unsaved message could not be restored (Tern will try again): {e}"));
+            }
+        }
+    }
+
+    async fn load_autosave(&self, acc: &Arc<AccountRt>, id: &str) -> Result<Draft, String> {
+        let saved = match acc.autosaves.load(id).map_err(|e| e.to_string())? {
+            drafts::Leftover::Plain(s) => *s,
+            drafts::Leftover::Encrypted(data) => {
+                let plain = self.gpg().decrypt(&data).await.map_err(|e| e.to_string())?.plaintext;
+                serde_json::from_slice(&plain).map_err(|e| e.to_string())?
+            }
+            drafts::Leftover::Message(raw) => {
+                // Its attachments are looked up in the blob store later.
+                acc.blobs.put(&raw).map_err(|e| e.to_string())?;
+                return self.open_draft(acc, &raw, id.to_owned()).await;
+            }
+        };
+        let mut draft = saved.draft;
+        draft.id = id.to_owned();
+        draft.account = acc.id.clone();
+        lock(&self.drafts).entry(draft.id.clone()).or_default().saved_blob = saved.saved_blob;
+        let is_held = |a: &String| a.starts_with(drafts::HELD_SCHEME);
+        if !draft.attachments.iter().any(is_held) {
+            return Ok(draft);
+        }
+        // The message they come from may be in another account (the From
+        // address was changed).
+        let raw = saved.source_blob.as_deref().and_then(|b| self.accounts().iter().find_map(|a| a.blobs.get(b).ok()));
+        let Some(raw) = raw else {
+            // The text matters more than waiting for something that is gone.
+            let (lost, kept): (Vec<_>, Vec<_>) = draft.attachments.into_iter().partition(is_held);
+            draft.attachments = kept;
+            let names: Vec<&str> = lost.iter().filter_map(|a| Some(a.split_once('/')?.1)).collect();
+            self.hub.error(format!("Restored a message without its attachments: {}", names.join(", ")));
+            return Ok(draft);
+        };
+        // Unreferenced once the draft was saved again: keep it from GC.
+        acc.blobs.put(&raw).map_err(|e| e.to_string())?;
+        let opened = drafts::open(&raw, &self.gpg()).await?;
+        let mut open = lock(&self.drafts);
+        let o = open.entry(draft.id.clone()).or_default();
+        o.held = Arc::new(opened.held);
+        o.source_blob = saved.source_blob;
+        Ok(draft)
+    }
+
+    async fn send(&self, draft: Draft) -> Result<(), String> {
+        let Identity { acc, from, pgp_key: key, .. } = self.identity(&draft.account)?;
+        let forwarded = self.forwarded(&draft)?.map(|f| f.raw);
         let gpg = self.gpg();
         let sender = compose::Sender { from, pgp_key: key.as_deref() };
-        let built = compose::build(&draft, &sender, &gpg, forwarded).await?;
+        let built = compose::build(&draft, &sender, &gpg, &self.held(&draft.id), forwarded).await?;
         let meta = tern_smtp::OutboxMeta {
             from: built.from,
             recipients: built.recipients,
@@ -1218,12 +1557,37 @@ impl Inner {
             failed: false,
             save_to_sent: acc.config.config.smtp.save_to_sent,
             reply_to_message: draft.reply_to_message.as_ref().filter(|k| k.account == acc.id).map(|k| k.id),
+            // Encrypted without a key of our own: nobody here can open it.
+            draft_state: if draft.encrypt && key.is_none() { String::new() } else { drafts::state_of(&draft) },
             forwarded_message: draft.forward_message.as_ref().filter(|k| k.account == acc.id).map(|k| k.id),
         };
         acc.outbox.enqueue(&built.raw, &meta).map_err(|e| format!("cannot write to the outbox: {e}"))?;
         acc.request(Request::Outbox);
+        // Safe in the outbox: the draft has served its purpose.
+        let saved_blob = lock(&self.drafts).get(&draft.id).and_then(|o| o.saved_blob.clone());
+        if !draft.id.is_empty() {
+            self.close_draft(&draft.id);
+        }
+        if let Some(saved) = &draft.draft_message {
+            self.remove_saved_draft(saved, saved_blob.as_deref());
+        }
         Ok(())
     }
+}
+
+/// An account as the sender of a draft.
+struct Identity {
+    acc: Arc<AccountRt>,
+    from: tern_core::Address,
+    pgp_key: Option<String>,
+    /// `encrypt_when_possible`
+    encrypts: bool,
+}
+
+/// Marked as a draft, or in the Drafts folder (not every client sets the flag).
+fn is_draft(acc: &AccountRt, m: &tern_core::MessageSummary) -> bool {
+    m.flags.contains(Flags::DRAFT)
+        || matches!(acc.store.folder(m.folder_id), Ok(Some(f)) if f.role == Some(tern_core::FolderRole::Drafts))
 }
 
 /// Coalesce hub notifications into frontend events.
@@ -1255,6 +1619,12 @@ async fn ticker(weak: Weak<Inner>) {
         if !dirty.new_mail.is_empty() {
             let inner = inner.clone();
             tokio::spawn(async move { inner.notify_new_mail(dirty.new_mail).await });
+        }
+        for (account, id) in dirty.refused_drafts {
+            if let Some(acc) = inner.account(&account) {
+                let inner = inner.clone();
+                tokio::spawn(async move { inner.recover_draft(&acc, &id).await });
+            }
         }
         let current = lock(&inner.current).clone();
         for key in dirty.bodies {

@@ -54,6 +54,10 @@ public:
     {
         post([request, e = qs(error)](EventBridge *b) { Q_EMIT b->draftQueued(request, e); });
     }
+    void draft_saved(std::uint64_t request, rust::String error, ffi::MessageKey message) const override
+    {
+        post([request, e = qs(error), k = Key::from(message)](EventBridge *b) { Q_EMIT b->draftSaved(request, e, k); });
+    }
     void send_result(bool ok, rust::String text) const override
     {
         post([ok, t = qs(text)](EventBridge *b) { Q_EMIT b->sendResult(ok, t); });

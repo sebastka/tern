@@ -7,6 +7,7 @@ use tern_core::model::Address;
 use tern_pgp::Gpg;
 use tern_smtp::mime::{self, Attachment, Headers};
 
+use crate::drafts::{HELD_SCHEME, Held};
 use crate::format::{self, Signature, signature_block};
 use crate::render::Rendered;
 use crate::types::{BodyFormat, Draft, MessageKey, ReplyMode};
@@ -177,19 +178,17 @@ pub struct Built {
     pub subject: String,
 }
 
-pub async fn build(draft: &Draft, sender: &Sender<'_>, gpg: &Gpg, forwarded: Option<Vec<u8>>) -> Result<Built, String> {
-    let to = parse_addresses(&draft.to)?;
-    let cc = parse_addresses(&draft.cc)?;
-    let bcc = parse_addresses(&draft.bcc)?;
-    let visible: Vec<String> = to.iter().chain(&cc).map(|a| a.email.clone()).collect();
-    let hidden: Vec<String> = bcc.iter().map(|a| a.email.clone()).collect();
-    let recipients: Vec<String> = visible.iter().chain(&hidden).cloned().collect();
-    if recipients.is_empty() {
-        return Err("no recipients".into());
-    }
-
+/// The attachments of a draft: local files, attachments kept in memory
+/// (`held`, see [`HELD_SCHEME`]) and the forwarded message.
+pub(crate) fn attachments(draft: &Draft, held: &Held, forwarded: Option<Vec<u8>>) -> Result<Vec<Attachment>, String> {
     let mut attachments = Vec::new();
     for path in &draft.attachments {
+        if let Some(rest) = path.strip_prefix(HELD_SCHEME) {
+            let (hash, name) = rest.split_once('/').unwrap_or((rest, "attachment"));
+            let a = held.get(hash).ok_or_else(|| format!("attachment {name} is no longer available"))?;
+            attachments.push(Attachment { filename: name.to_owned(), ..a.clone() });
+            continue;
+        }
         let data = std::fs::read(path).map_err(|e| format!("cannot read attachment {path}: {e}"))?;
         let filename =
             std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -202,6 +201,43 @@ pub async fn build(draft: &Draft, sender: &Sender<'_>, gpg: &Gpg, forwarded: Opt
             data: raw,
         });
     }
+    Ok(attachments)
+}
+
+/// Header fields common to sent messages and drafts.
+pub(crate) fn headers(draft: &Draft, from: &Address, to: Vec<Address>, cc: Vec<Address>) -> Headers {
+    let domain = from.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("localhost");
+    Headers {
+        from: from.clone(),
+        to,
+        cc,
+        subject: draft.subject.clone(),
+        message_id: format!("{}@{domain}", mime::random_token()),
+        in_reply_to: Some(clean_msgid(&draft.in_reply_to)).filter(|s| !s.is_empty()),
+        references: draft.references.split_whitespace().map(clean_msgid).filter(|s| !s.is_empty()).collect(),
+        date: crate::time::rfc2822_now(),
+        extra: Vec::new(),
+    }
+}
+
+pub async fn build(
+    draft: &Draft,
+    sender: &Sender<'_>,
+    gpg: &Gpg,
+    held: &Held,
+    forwarded: Option<Vec<u8>>,
+) -> Result<Built, String> {
+    let to = parse_addresses(&draft.to)?;
+    let cc = parse_addresses(&draft.cc)?;
+    let bcc = parse_addresses(&draft.bcc)?;
+    let visible: Vec<String> = to.iter().chain(&cc).map(|a| a.email.clone()).collect();
+    let hidden: Vec<String> = bcc.iter().map(|a| a.email.clone()).collect();
+    let recipients: Vec<String> = visible.iter().chain(&hidden).cloned().collect();
+    if recipients.is_empty() {
+        return Err("no recipients".into());
+    }
+
+    let attachments = attachments(draft, held, forwarded)?;
     let content = match draft.format {
         BodyFormat::Plain => mime::body_entity(&draft.body, &attachments),
         // The Markdown source is the text version: it's meant to be readable.
@@ -235,17 +271,7 @@ pub async fn build(draft: &Draft, sender: &Sender<'_>, gpg: &Gpg, forwarded: Opt
         content
     };
 
-    let domain = sender.from.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("localhost");
-    let headers = Headers {
-        from: sender.from.clone(),
-        to,
-        cc,
-        subject: draft.subject.clone(),
-        message_id: format!("{}@{domain}", mime::random_token()),
-        in_reply_to: Some(clean_msgid(&draft.in_reply_to)).filter(|s| !s.is_empty()),
-        references: draft.references.split_whitespace().map(clean_msgid).filter(|s| !s.is_empty()).collect(),
-        date: crate::time::rfc2822_now(),
-    };
+    let headers = headers(draft, &sender.from, to, cc);
     Ok(Built {
         raw: mime::message(&headers, &content),
         from: sender.from.email.clone(),
@@ -256,7 +282,7 @@ pub async fn build(draft: &Draft, sender: &Sender<'_>, gpg: &Gpg, forwarded: Opt
 
 /// A Message-ID without brackets, whitespace or line breaks (these end up
 /// in headers).
-fn clean_msgid(s: &str) -> String {
+pub(crate) fn clean_msgid(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '<' | '>')).collect()
 }
 
@@ -336,12 +362,12 @@ mod tests {
             format: BodyFormat::Markdown,
             ..Default::default()
         };
-        let b = build(&d, &sender, &gpg, None).await.unwrap();
+        let b = build(&d, &sender, &gpg, &Held::new(), None).await.unwrap();
         let m = mail_parser::MessageParser::default().parse(&b.raw).unwrap();
         assert!(m.body_text(0).unwrap().contains("**bold** text"));
         assert!(m.body_html(0).unwrap().contains("<strong>bold</strong>"));
         let d = Draft { body: "<p>Hello <b>there</b><script>x()</script></p>".into(), format: BodyFormat::Html, ..d };
-        let b = build(&d, &sender, &gpg, None).await.unwrap();
+        let b = build(&d, &sender, &gpg, &Held::new(), None).await.unwrap();
         let m = mail_parser::MessageParser::default().parse(&b.raw).unwrap();
         let html = m.body_html(0).unwrap();
         assert!(html.contains("<b>there</b>") && !html.contains("script"), "{html}");
@@ -359,7 +385,7 @@ mod tests {
             body: "Body".into(),
             ..Default::default()
         };
-        let b = build(&d, &sender, &gpg, None).await.unwrap();
+        let b = build(&d, &sender, &gpg, &Held::new(), None).await.unwrap();
         assert_eq!(b.recipients, vec!["a@x.org", "secret@x.org"]);
         let s = String::from_utf8(b.raw).unwrap();
         assert!(s.contains("Message-ID: <") && s.contains("@x.org>"));

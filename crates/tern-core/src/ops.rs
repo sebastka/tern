@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::backend::{BackendError, MailBackend};
-use crate::blobs::BlobStore;
+use crate::blobs::{BlobHash, BlobStore};
 use crate::model::*;
 use crate::store::Store;
 use crate::{Error, Result};
@@ -46,6 +46,12 @@ pub enum PendingOp {
         uids: Vec<u32>,
         #[serde(default)]
         uidvalidity: Option<u32>,
+    },
+    /// Expunge an uploaded message whose UID the server didn't tell (no
+    /// UIDPLUS).
+    ExpungeCopy {
+        folder: String,
+        message_id: String,
     },
     Append {
         folder: String,
@@ -114,9 +120,46 @@ pub fn move_messages(store: &Store, ids: &[MessageId], to: FolderId) -> Result<(
     Ok(())
 }
 
+/// Remove messages for good, without going through Trash (a draft that was
+/// sent or replaced by a newer version). Uploads still queued are cancelled.
+pub fn remove_permanently(store: &Store, ids: &[MessageId]) -> Result<()> {
+    for (folder, msgs) in by_folder(store, ids)? {
+        let mut cancelled = Vec::new();
+        for (op_id, op) in store.pending_ops()? {
+            if let PendingOp::Append { message: Some(m), .. } = op
+                && msgs.iter().any(|s| s.id == m && s.uid.is_none())
+            {
+                store.remove_op(op_id)?;
+                cancelled.push(m);
+            }
+        }
+        // Read again: a running upload may just have got its UID.
+        let ids: Vec<MessageId> = msgs.iter().map(|m| m.id).collect();
+        let now = store.messages(&ids)?;
+        let uids: Vec<u32> = now.iter().filter_map(|m| m.uid).collect();
+        let (name, uidvalidity) = folder_info(store, folder)?;
+        store.delete_local(&ids)?;
+        // Uploaded, but its UID isn't known yet.
+        for m in now.into_iter().filter(|m| m.uid.is_none() && !cancelled.contains(&m.id)) {
+            if let Some(message_id) = m.envelope.message_id {
+                store.push_op(&PendingOp::ExpungeCopy { folder: name.clone(), message_id })?;
+            }
+        }
+        if !uids.is_empty() {
+            store.push_op(&PendingOp::Expunge { folder: name, uids, uidvalidity })?;
+        }
+    }
+    Ok(())
+}
+
 /// Delete: move to Trash, or remove permanently when already in Trash (or
-/// when the account has no Trash folder).
+/// when the account has no Trash folder). Drafts not uploaded yet are only
+/// known here, so they are removed at once.
 pub fn delete(store: &Store, ids: &[MessageId]) -> Result<()> {
+    let (unsent, ids): (Vec<_>, Vec<_>) =
+        store.messages(ids)?.into_iter().partition(|m| m.uid.is_none() && m.flags.contains(Flags::DRAFT));
+    remove_permanently(store, &unsent.iter().map(|m| m.id).collect::<Vec<_>>())?;
+    let ids = &ids.iter().map(|m| m.id).collect::<Vec<_>>()[..];
     let trash = store.folder_by_role(FolderRole::Trash)?;
     for (folder, msgs) in by_folder(store, ids)? {
         let ids: Vec<_> = msgs.iter().map(|m| m.id).collect();
@@ -147,7 +190,8 @@ pub fn ensure_folder(store: &Store, name: &str, delimiter: Option<&str>) -> Resu
     Ok(id)
 }
 
-/// Store a message locally in `folder` and queue its upload (sent copies).
+/// Store a message locally in `folder` and queue its upload (sent copies,
+/// drafts).
 pub fn append(store: &Store, blobs: &BlobStore, folder: FolderId, raw: &[u8], flags: Flags) -> Result<MessageId> {
     let blob = blobs.put(raw)?;
     blobs.sync()?;
@@ -167,18 +211,30 @@ pub struct ReplayReport {
     pub done: usize,
     /// Ops dropped after repeated permanent failures, with the last error.
     pub dropped: Vec<String>,
+    /// Drafts the server refused to store. Their blobs are the only copy, so
+    /// the caller must hand them back to the user.
+    pub refused_drafts: Vec<BlobHash>,
     /// Ops still queued (we went offline).
     pub remaining: usize,
 }
 
 /// Replay queued ops in order. Stops at the first transient (network) error
-/// so ordering is preserved; the rest waits for the next run.
-pub async fn replay(store: &Store, blobs: &BlobStore, backend: &mut dyn MailBackend) -> Result<ReplayReport> {
+/// so ordering is preserved; the rest waits for the next run. `report` is
+/// filled in either way: ops may have been dropped before the error.
+pub async fn replay(
+    store: &Store,
+    blobs: &BlobStore,
+    backend: &mut dyn MailBackend,
+    report: &mut ReplayReport,
+) -> Result<()> {
     let ops = store.pending_ops()?;
-    let mut report = ReplayReport::default();
     for (i, (id, op)) in ops.iter().enumerate() {
+        // Cancelled since the list was read (a draft was sent or replaced).
+        if !store.has_op(*id)? {
+            continue;
+        }
         debug!(?op, "replaying");
-        match run_op(store, blobs, backend, op).await {
+        match run_op(store, blobs, backend, *id, op).await {
             Ok(()) => {
                 store.remove_op(*id)?;
                 report.done += 1;
@@ -193,12 +249,17 @@ pub async fn replay(store: &Store, blobs: &BlobStore, backend: &mut dyn MailBack
                 if attempts >= MAX_ATTEMPTS || matches!(e, Error::Backend(BackendError::Refused(_))) {
                     store.remove_op(*id)?;
                     release(store, op)?;
+                    if let PendingOp::Append { blob, flags, .. } = op
+                        && flags.contains(Flags::DRAFT)
+                    {
+                        report.refused_drafts.push(blob.clone());
+                    }
                     report.dropped.push(format!("{}: {e}", describe(op)));
                 }
             }
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Undo the local side of a dropped op so the next sync shows the server
@@ -227,6 +288,7 @@ fn describe(op: &PendingOp) -> String {
         PendingOp::SetFlags { folder, uids, .. } => format!("flag change of {} message(s) in {folder}", uids.len()),
         PendingOp::Move { from, to, uids, .. } => format!("move of {} message(s) from {from} to {to}", uids.len()),
         PendingOp::Expunge { folder, uids, .. } => format!("deletion of {} message(s) in {folder}", uids.len()),
+        PendingOp::ExpungeCopy { folder, .. } => format!("deletion of a message in {folder}"),
         PendingOp::Append { folder, .. } => format!("upload to {folder}"),
         PendingOp::CreateFolder { name } => format!("creation of folder {name}"),
     }
@@ -244,7 +306,35 @@ async fn select_checked(backend: &mut dyn MailBackend, folder: &str, uidvalidity
     }
 }
 
-async fn run_op(store: &Store, blobs: &BlobStore, backend: &mut dyn MailBackend, op: &PendingOp) -> Result<()> {
+/// Expunge a recently uploaded message, found by its Message-ID.
+async fn expunge_copy(backend: &mut dyn MailBackend, folder: &str, message_id: &str) -> Result<()> {
+    backend.select(folder).await?;
+    let mut uids = backend.uids(folder).await?;
+    uids.sort_unstable();
+    let recent = &uids[uids.len().saturating_sub(100)..];
+    if recent.is_empty() {
+        return Ok(());
+    }
+    let found: Vec<u32> = backend
+        .fetch_headers(folder, recent)
+        .await?
+        .iter()
+        .filter(|h| crate::headers::parse_envelope(&h.header, None).message_id.as_deref() == Some(message_id))
+        .map(|h| h.uid)
+        .collect();
+    if !found.is_empty() {
+        backend.expunge(folder, &found).await?;
+    }
+    Ok(())
+}
+
+async fn run_op(
+    store: &Store,
+    blobs: &BlobStore,
+    backend: &mut dyn MailBackend,
+    op_id: i64,
+    op: &PendingOp,
+) -> Result<()> {
     match op {
         PendingOp::SetFlags { folder, uids, messages, add, remove, uidvalidity } => {
             select_checked(backend, folder, *uidvalidity).await?;
@@ -272,10 +362,20 @@ async fn run_op(store: &Store, blobs: &BlobStore, backend: &mut dyn MailBackend,
             select_checked(backend, folder, *uidvalidity).await?;
             backend.expunge(folder, uids).await?;
         }
+        PendingOp::ExpungeCopy { folder, message_id } => expunge_copy(backend, folder, message_id).await?,
         PendingOp::CreateFolder { name } => backend.create_folder(name).await?,
         PendingOp::Append { folder, blob, flags, message } => {
             let raw = blobs.get(blob)?;
             let uid = backend.append(folder, *flags, &raw).await?;
+            // Cancelled during the upload: take the server's copy back.
+            if !store.has_op(op_id)? {
+                match (uid, crate::headers::parse_envelope(&raw, None).message_id) {
+                    (Some(uid), _) => backend.expunge(folder, &[uid]).await?,
+                    (None, Some(id)) => expunge_copy(backend, folder, &id).await?,
+                    (None, None) => {}
+                }
+                return Ok(());
+            }
             if let Some(m) = message {
                 store.confirm_local(*m, uid)?;
             }

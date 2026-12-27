@@ -28,6 +28,8 @@ public:
     virtual void progress(rust::String account, rust::String folder, std::uint32_t done, std::uint32_t total) const = 0;
     virtual void config_changed(rust::Vec<rust::String> issues) const = 0;
     virtual void draft_queued(std::uint64_t request, rust::String error) const = 0;
+    // Result of save_draft; message.account is empty on error.
+    virtual void draft_saved(std::uint64_t request, rust::String error, MessageKey message) const = 0;
     virtual void send_result(bool ok, rust::String text) const = 0;
     virtual void error(rust::String text) const = 0;
     virtual void raise_window(rust::String activation_token) const = 0;

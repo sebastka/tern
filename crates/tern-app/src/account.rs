@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use crate::drafts::Autosaves;
 use crate::hub::Hub;
 use crate::types::{AccountState, MessageKey};
 
@@ -48,6 +49,7 @@ pub struct AccountRt {
     pub store: Arc<Store>,
     pub blobs: Arc<BlobStore>,
     pub outbox: Outbox,
+    pub autosaves: Autosaves,
     /// Configured Sent folder (`sent_folder`, `/`-separated), resolved over
     /// account, profile and tern.toml. Kept current on config reloads.
     pub sent_folder: Mutex<Option<String>>,
@@ -67,6 +69,39 @@ impl AccountRt {
             return Ok(None);
         };
         Ok(Some(name.replace('/', &self.delimiter()?)))
+    }
+
+    /// The folder for saved drafts: the server's `\Drafts` folder, else
+    /// `Drafts` next to its Sent folder (created if missing).
+    pub fn drafts_folder(&self) -> tern_core::Result<tern_core::FolderId> {
+        if let Some(f) = self.store.folder_by_role(FolderRole::Drafts)? {
+            return Ok(f.id);
+        }
+        let delimiter = self.delimiter()?;
+        let sent = self.store.folder_by_role(FolderRole::Sent)?;
+        let name = match sent.as_ref().and_then(|s| s.parent_name()) {
+            Some(parent) => format!("{parent}{delimiter}Drafts"),
+            None => "Drafts".into(),
+        };
+        ops::ensure_folder(&self.store, &name, Some(&delimiter))
+    }
+
+    /// Read a message's blob. If the file is gone and the server still has
+    /// the message, it is marked as not downloaded: `None`, as for a message
+    /// whose body wasn't downloaded yet.
+    pub fn read_blob(&self, blob: Option<&str>) -> tern_core::Result<Option<Vec<u8>>> {
+        let Some(blob) = blob else { return Ok(None) };
+        match self.blobs.get(blob) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.store.forget_blobs(&[blob.to_owned()])? == 0 {
+                    return Err(e.into());
+                }
+                warn!(account = %self.id, blob, "message file missing; downloading it again");
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The server's hierarchy delimiter (`/` until folders are known).
@@ -103,6 +138,7 @@ pub fn start(
     let compression = profile.store.compress.then_some(profile.store.compression_level);
     let blobs = Arc::new(BlobStore::open(dir.join("blobs"), compression)?);
     let outbox = Outbox::open(dir.join("outbox"))?;
+    let autosaves = Autosaves::open(dir.join("drafts"))?;
     let (tx, rx) = mpsc::unbounded_channel();
     let acc = Arc::new(AccountRt {
         id: account.id.clone(),
@@ -110,6 +146,7 @@ pub fn start(
         store,
         blobs,
         outbox,
+        autosaves,
         sent_folder: Mutex::new(None),
         tx: tx.clone(),
         tasks: Mutex::new(Vec::new()),
@@ -126,19 +163,28 @@ pub fn start(
     let handle = rt.spawn(worker.run());
     acc.tasks.lock().expect("fresh mutex").push(handle);
     // Blob GC after things settled; unreferenced blobs older than a week.
+    // Messages whose blob is missing are downloaded again by the next sync.
     let gc_acc = acc.clone();
     let gc = rt.spawn(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         let acc = gc_acc;
-        let r = tokio::task::spawn_blocking(move || -> tern_core::Result<usize> {
+        let r = tokio::task::spawn_blocking(move || -> tern_core::Result<(usize, usize)> {
             let refs = acc.store.referenced_blobs()?;
-            Ok(acc.blobs.gc(&refs, Duration::from_secs(7 * 24 * 3600))?)
+            let report = acc.blobs.gc(&refs, Duration::from_secs(7 * 24 * 3600))?;
+            Ok((report.deleted, acc.store.forget_blobs(&report.missing)?))
         })
         .await;
-        if let Ok(Ok(n)) = r
-            && n > 0
-        {
-            info!(n, "garbage-collected blobs");
+        match r {
+            Ok(Ok((deleted, lost))) => {
+                if deleted > 0 {
+                    info!(deleted, "garbage-collected blobs");
+                }
+                if lost > 0 {
+                    warn!(lost, "message files were missing; downloading them again");
+                }
+            }
+            Ok(Err(e)) => warn!("blob garbage collection: {e}"),
+            Err(_) => {}
         }
     });
     acc.tasks.lock().expect("fresh mutex").push(gc);
@@ -341,11 +387,21 @@ impl Worker {
     }
 
     async fn replay(&mut self, b: &mut ImapBackend) -> Result<(), Failure> {
-        let report = ops::replay(&self.acc.store, &self.acc.blobs, b).await?;
+        let mut report = ops::ReplayReport::default();
+        let result = ops::replay(&self.acc.store, &self.acc.blobs, b, &mut report).await;
         for d in &report.dropped {
             self.hub.error(format!("{}: gave up on {d}", self.acc.config.config.name));
         }
-        Ok(())
+        // The blob is the only copy left: back to the user it goes.
+        for blob in &report.refused_drafts {
+            let id = tern_smtp::mime::random_token();
+            let restored = self.acc.blobs.get(blob).and_then(|raw| self.acc.autosaves.save_message(&id, &raw));
+            match restored {
+                Ok(()) => self.hub.draft_refused(&self.acc.id, id),
+                Err(e) => self.hub.error(format!("A draft could not be saved on the server or restored: {e}")),
+            }
+        }
+        Ok(result?)
     }
 
     /// Handle requests that arrived during a long sync, so user actions
@@ -482,10 +538,30 @@ impl Worker {
                     item.meta.failed = true;
                     item.meta.last_error = Some(e.clone());
                     let _ = self.acc.outbox.update(&item);
-                    self.hub.sent(false, format!("Sending \"{}\" failed: {e}", item.meta.subject));
+                    let mut text = format!("Sending \"{}\" failed: {e}", item.meta.subject);
+                    match self.reopen_rejected(&item, &raw) {
+                        Ok(true) => text.push_str("\n\nThe message is open again, so you can correct it."),
+                        Ok(false) => {}
+                        Err(e) => warn!("cannot reopen rejected message {}: {e}", item.id),
+                    }
+                    self.hub.sent(false, text);
                 }
             }
         }
+    }
+
+    /// Open a message the server rejected in a composer again. False if that
+    /// isn't possible; it then stays in the outbox, marked as failed.
+    fn reopen_rejected(&self, item: &tern_smtp::OutboxItem, raw: &[u8]) -> std::io::Result<bool> {
+        if item.meta.draft_state.is_empty() {
+            return Ok(false);
+        }
+        let id = tern_smtp::mime::random_token();
+        let draft = crate::drafts::from_rejected(raw, &item.meta.recipients, &item.meta.draft_state);
+        self.acc.autosaves.save_message(&id, &draft)?;
+        self.hub.draft_refused(&self.acc.id, id);
+        self.acc.outbox.remove(&item.id)?;
+        Ok(true)
     }
 
     /// Best-effort bookkeeping after a successful send: copy to Sent and mark

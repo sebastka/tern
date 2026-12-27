@@ -77,6 +77,11 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     // Column order comes from the config (`[ui.message_list]`).
     m_list->header()->setSectionsMovable(false);
     connect(m_list->selectionModel(), &QItemSelectionModel::currentChanged, this, &MainWindow::messageActivated);
+    // Enter or double click (by the platform's convention).
+    connect(m_list, &QTreeView::activated, this, [this] {
+        if (inDrafts())
+            editDraft();
+    });
     connect(m_list->selectionModel(), &QItemSelectionModel::selectionChanged, this, &MainWindow::updateActions);
     // Date section headers span the whole row.
     connect(m_listModel, &QAbstractItemModel::modelReset, this, [this] {
@@ -157,6 +162,8 @@ void MainWindow::createActions()
                            [] { core().sync_now(); });
     QAction *newMsg = action(QStringLiteral("mail-message-new"), tr("New Message"), QKeySequence::New,
                              &MainWindow::compose);
+    m_editDraftAct = action(QStringLiteral("document-edit"), tr("Edit Draft"), QKeySequence(Qt::CTRL | Qt::Key_E),
+                            &MainWindow::editDraft);
     m_replyAct = action(QStringLiteral("mail-reply-sender"), tr("Reply"), QKeySequence(Qt::CTRL | Qt::Key_R),
                         [this] { reply(ffi::ReplyMode::Reply); });
     m_replyAllAct = action(QStringLiteral("mail-reply-all"), tr("Reply All"),
@@ -199,6 +206,7 @@ void MainWindow::createActions()
     tb->addAction(sync);
     tb->addAction(newMsg);
     tb->addSeparator();
+    tb->addAction(m_editDraftAct);
     tb->addAction(m_replyAct);
     tb->addAction(m_replyAllAct);
     tb->addAction(m_forwardAct);
@@ -253,7 +261,7 @@ void MainWindow::createActions()
     QMenu *view = menuBar()->addMenu(tr("&View"));
     view->addAction(m_threadedAct);
     QMenu *msg = menuBar()->addMenu(tr("&Message"));
-    for (QAction *a : {m_replyAct, m_replyAllAct, m_forwardAct})
+    for (QAction *a : {m_editDraftAct, m_replyAct, m_replyAllAct, m_forwardAct})
         msg->addAction(a);
     msg->addSeparator();
     for (QAction *a : {m_markReadAct, m_markUnreadAct, m_flagAct})
@@ -273,7 +281,7 @@ void MainWindow::createActions()
     });
 
     m_list->setContextMenuPolicy(Qt::ActionsContextMenu);
-    for (QAction *a : {m_replyAct, m_replyAllAct, m_forwardAct})
+    for (QAction *a : {m_editDraftAct, m_replyAct, m_replyAllAct, m_forwardAct})
         m_list->addAction(a);
     auto *sep = new QAction(this);
     sep->setSeparator(true);
@@ -679,6 +687,10 @@ void MainWindow::updateActions()
     const bool any = !m_list->selectionModel()->selectedRows().isEmpty();
     for (QAction *a : {m_replyAct, m_replyAllAct, m_forwardAct, m_sourceAct})
         a->setEnabled(one);
+    // Only shown where it applies.
+    const bool drafts = inDrafts();
+    m_editDraftAct->setVisible(drafts);
+    m_editDraftAct->setEnabled(drafts && one);
     for (QAction *a : {m_deleteAct, m_markReadAct, m_markUnreadAct, m_flagAct})
         a->setEnabled(any);
     // Archiving needs an `archive` folder pattern for the account.
@@ -709,8 +721,50 @@ void MainWindow::compose()
     openDraft(core().new_draft(rs(account)));
 }
 
+bool MainWindow::inDrafts() const
+{
+    return m_folderModel->data(m_folderModel->indexOf(m_folder), FolderModel::FolderRoleName).toString() == u"drafts";
+}
+
+// The composer that has this saved draft open, if any.
+static ComposeWindow *composerFor(const Key &draft)
+{
+    if (!draft.valid())
+        return nullptr;
+    for (QWidget *w : QApplication::topLevelWidgets())
+        if (auto *c = qobject_cast<ComposeWindow *>(w); c && c->draftMessage() == draft)
+            return c;
+    return nullptr;
+}
+
+static void raiseComposer(ComposeWindow *w)
+{
+    // Hidden: being saved or sent right now.
+    if (!w->isVisible())
+        return;
+    w->raise();
+    w->activateWindow();
+}
+
+void MainWindow::editDraft()
+{
+    const Key key = currentKey();
+    if (!key.valid())
+        return;
+    if (auto *open = composerFor(key))
+        raiseComposer(open);
+    else
+        core().edit_draft(key.toFfi());
+}
+
 void MainWindow::openDraft(const ffi::Draft &draft)
 {
+    // Asked for twice before it was loaded.
+    if (auto *open = composerFor(Key::from(draft.draft_message)); open && !draft.recovered) {
+        core().close_draft(draft.id);
+        raiseComposer(open);
+        return;
+    }
     auto *w = new ComposeWindow(draft);
     w->show();
 }

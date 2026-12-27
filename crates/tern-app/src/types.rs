@@ -2,8 +2,10 @@
 //! strings, integers, vectors and simple enums only, so `cxx` (and later
 //! gtk-rs) can map them directly.
 
+use serde::{Deserialize, Serialize};
+
 /// Identifies a message: account id + local message id.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MessageKey {
     pub account: String,
     pub id: i64,
@@ -236,7 +238,7 @@ pub struct MessageView {
 }
 
 /// Editor mode / body format of an outgoing message.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BodyFormat {
     #[default]
     Plain,
@@ -247,8 +249,12 @@ pub enum BodyFormat {
 
 /// An outgoing message as entered in the composer. Address fields are
 /// free-form comma-separated lists.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Draft {
+    /// Names the draft while it is being written (autosave, attachments kept
+    /// in memory). Given by the core; frontends pass it back unchanged.
+    pub id: String,
     pub account: String,
     pub to: String,
     pub cc: String,
@@ -260,7 +266,8 @@ pub struct Draft {
     pub in_reply_to: String,
     /// Space-separated Message-IDs without brackets.
     pub references: String,
-    /// Local file paths.
+    /// Local file paths, or `tern-attachment:<hash>/<file name>` for
+    /// attachments of the saved draft this was opened from.
     pub attachments: Vec<String>,
     pub sign: bool,
     pub encrypt: bool,
@@ -271,6 +278,15 @@ pub struct Draft {
     pub reply_to_message: Option<MessageKey>,
     /// When forwarding: attach this message as `message/rfc822`.
     pub forward_message: Option<MessageKey>,
+    /// The forwarded message is among `attachments` already (a saved draft
+    /// contains it).
+    pub forward_attached: bool,
+    /// The message in the Drafts folder this was opened from or last saved
+    /// as. Saving replaces it; sending removes it.
+    pub draft_message: Option<MessageKey>,
+    /// Restored after a crash or a failed upload: not saved anywhere else, so
+    /// closing the composer must ask.
+    pub recovered: bool,
 }
 
 /// Which recipients of a draft have an encryption key in the local keyring.
@@ -333,7 +349,8 @@ pub enum Event {
     },
     /// Result of `open_message`.
     MessageLoaded(MessageView),
-    /// Result of `prepare_reply`.
+    /// Open this draft in a composer: the result of `prepare_reply` or
+    /// `edit_draft`, or a draft restored after a crash.
     ComposeReady(Draft),
     AccountStatus {
         account: String,
@@ -356,6 +373,13 @@ pub enum Event {
     DraftQueued {
         request: u64,
         error: String,
+    },
+    /// Result of `save_draft`: `message` is the saved draft, or `error` says
+    /// why it couldn't be saved.
+    DraftSaved {
+        request: u64,
+        error: String,
+        message: Option<MessageKey>,
     },
     /// An outgoing message was sent (`ok`) or failed.
     SendResult {

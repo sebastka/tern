@@ -30,6 +30,12 @@ struct Server {
     folders: BTreeMap<String, FakeFolder>,
     modseq: u64,
     offline: bool,
+    /// Refuse every APPEND (e.g. over quota).
+    refuse_append: bool,
+    /// APPEND doesn't report the new UID.
+    no_uidplus: bool,
+    /// Runs during the next APPEND (the user acting meanwhile).
+    during_append: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Server {
@@ -169,13 +175,19 @@ impl MailBackend for Fake {
     }
     async fn append(&mut self, folder: &str, flags: Flags, raw: &[u8]) -> BackendResult<Option<u32>> {
         let mut s = self.srv()?;
+        if s.refuse_append {
+            return Err(BackendError::Refused("[OVERQUOTA] mailbox full".into()));
+        }
         s.modseq += 1;
         let ms = s.modseq;
         let f = s.folders.get_mut(folder).unwrap();
         let u = f.uidnext;
         f.uidnext += 1;
         f.msgs.insert(u, Msg { raw: raw.to_vec(), flags, modseq: ms });
-        Ok(Some(u))
+        if let Some(act) = s.during_append.take() {
+            act();
+        }
+        Ok((!s.no_uidplus).then_some(u))
     }
     async fn wait_for_changes(&mut self, _: &str, _: Duration) -> BackendResult<WaitOutcome> {
         Ok(WaitOutcome::Timeout)
@@ -408,4 +420,132 @@ async fn offline_folder_creation_and_move() {
     assert_eq!(srv.lock().unwrap().folders["Archive/2026"].msgs.len(), 1);
     assert_eq!(env.folder("Archive/2026").total, 1);
     assert_eq!(env.folder("INBOX").total, 1);
+}
+
+#[tokio::test]
+async fn lost_blob_is_downloaded_again() {
+    let srv = server();
+    let env = Env::new();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    let id = env.store.ids_by_date(env.folder("INBOX").id).unwrap()[0];
+    let blob = env.store.message(id).unwrap().unwrap().blob.unwrap();
+    std::fs::remove_file(env._dir.path().join("blobs").join(&blob[..2]).join(format!("{blob}.eml.zst"))).unwrap();
+
+    let refs = env.store.referenced_blobs().unwrap();
+    let missing = env.blobs.gc(&refs, Duration::from_secs(3600)).unwrap().missing;
+    assert_eq!(missing, vec![blob.clone()]);
+    assert_eq!(env.store.forget_blobs(&missing).unwrap(), 1);
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    assert_eq!(env.store.message(id).unwrap().unwrap().blob, Some(blob.clone()));
+    assert!(env.blobs.get(&blob).unwrap().ends_with(b"body second\r\n"));
+}
+
+fn draft(n: u32) -> Vec<u8> {
+    format!("From: me@example.org\r\nSubject: draft {n}\r\nMessage-ID: <d{n}@x>\r\n\r\nv{n}\r\n").into_bytes()
+}
+
+const DRAFT: Flags = Flags::DRAFT.union(Flags::SEEN);
+
+#[tokio::test]
+async fn replaced_drafts_leave_one_version() {
+    let srv = server();
+    let env = Env::new();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    let folder = ops::ensure_folder(&env.store, "Drafts", Some("/")).unwrap();
+    // Saved twice while offline: the first version is never uploaded.
+    let v1 = ops::append(&env.store, &env.blobs, folder, &draft(1), DRAFT).unwrap();
+    let v2 = ops::append(&env.store, &env.blobs, folder, &draft(2), DRAFT).unwrap();
+    ops::remove_permanently(&env.store, &[v1]).unwrap();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    assert_eq!(
+        srv.lock().unwrap().folders["Drafts"].msgs.values().map(|m| m.raw.clone()).collect::<Vec<_>>(),
+        [draft(2)]
+    );
+    // Replaced once uploaded: expunged, not moved to Trash.
+    let v3 = ops::append(&env.store, &env.blobs, folder, &draft(3), DRAFT).unwrap();
+    ops::remove_permanently(&env.store, &[v2]).unwrap();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    {
+        let s = srv.lock().unwrap();
+        assert_eq!(s.folders["Drafts"].msgs.values().map(|m| m.raw.clone()).collect::<Vec<_>>(), [draft(3)]);
+        assert!(s.folders["Trash"].msgs.is_empty());
+    }
+    assert_eq!(env.store.ids_by_date(folder).unwrap(), vec![v3]);
+}
+
+#[tokio::test]
+async fn deleting_a_draft_before_its_upload() {
+    let srv = server();
+    let env = Env::new();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    let folder = ops::ensure_folder(&env.store, "Drafts", Some("/")).unwrap();
+    let id = ops::append(&env.store, &env.blobs, folder, &draft(1), DRAFT).unwrap();
+    ops::delete(&env.store, &[id]).unwrap();
+    let report = env.sync(&mut Fake(srv.clone())).await.unwrap();
+    assert!(report.dropped.is_empty(), "{report:?}");
+    assert!(srv.lock().unwrap().folders["Drafts"].msgs.is_empty());
+    assert_eq!(env.folder("Drafts").total, 0);
+}
+
+#[tokio::test]
+async fn refused_draft_is_handed_back() {
+    let srv = server();
+    let env = Env::new();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    let archive = env.folder("Archive").id;
+    srv.lock().unwrap().refuse_append = true;
+    ops::append(&env.store, &env.blobs, archive, &draft(1), DRAFT).unwrap();
+    // A sent copy isn't a draft: reported, but nothing to hand back.
+    ops::append(&env.store, &env.blobs, archive, &draft(2), Flags::SEEN).unwrap();
+    let report = env.sync(&mut Fake(srv.clone())).await.unwrap();
+    assert_eq!(report.dropped.len(), 2, "{report:?}");
+    assert_eq!(report.refused_drafts.len(), 1);
+    assert_eq!(env.blobs.get(&report.refused_drafts[0]).unwrap(), draft(1));
+}
+
+#[tokio::test]
+async fn draft_replaced_without_uidplus() {
+    let srv = server();
+    srv.lock().unwrap().no_uidplus = true;
+    let env = Env::new();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    let folder = ops::ensure_folder(&env.store, "Drafts", Some("/")).unwrap();
+    let v1 = ops::append(&env.store, &env.blobs, folder, &draft(1), DRAFT).unwrap();
+    // Uploaded, but Drafts isn't synced yet: the UID is unknown.
+    ops::replay(&env.store, &env.blobs, &mut Fake(srv.clone()), &mut Default::default()).await.unwrap();
+    assert_eq!(env.store.message(v1).unwrap().unwrap().uid, None);
+    ops::append(&env.store, &env.blobs, folder, &draft(2), DRAFT).unwrap();
+    ops::remove_permanently(&env.store, &[v1]).unwrap();
+    env.sync(&mut Fake(srv.clone())).await.unwrap();
+    let left: Vec<_> = srv.lock().unwrap().folders["Drafts"].msgs.values().map(|m| m.raw.clone()).collect();
+    assert_eq!(left, [draft(2)]);
+    assert_eq!(env.folder("Drafts").total, 1);
+}
+
+#[tokio::test]
+async fn draft_sent_while_it_is_uploaded() {
+    for no_uidplus in [false, true] {
+        let srv = server();
+        let env = Env::new();
+        env.sync(&mut Fake(srv.clone())).await.unwrap();
+        let inbox_msg = env.store.ids_by_date(env.folder("INBOX").id).unwrap()[0];
+        let folder = ops::ensure_folder(&env.store, "Drafts", Some("/")).unwrap();
+        let id = ops::append(&env.store, &env.blobs, folder, &draft(1), DRAFT).unwrap();
+        let store = Arc::new(Store::open(&env._dir.path().join("store.sqlite")).unwrap());
+        // The same store object the replay uses, as in the app.
+        let env_store = store.clone();
+        {
+            let mut s = srv.lock().unwrap();
+            s.no_uidplus = no_uidplus;
+            s.during_append = Some(Box::new(move || {
+                ops::remove_permanently(&env_store, &[id]).unwrap();
+                ops::set_flags(&env_store, &[inbox_msg], Flags::FLAGGED, Flags::empty()).unwrap();
+            }));
+        }
+        ops::replay(&store, &env.blobs, &mut Fake(srv.clone()), &mut Default::default()).await.unwrap();
+        assert!(srv.lock().unwrap().folders["Drafts"].msgs.is_empty(), "no_uidplus={no_uidplus}");
+        // What the user did meanwhile is still queued, and carried out.
+        ops::replay(&store, &env.blobs, &mut Fake(srv.clone()), &mut Default::default()).await.unwrap();
+        assert_eq!(srv.lock().unwrap().folders["INBOX"].msgs[&2].flags, Flags::FLAGGED);
+    }
 }

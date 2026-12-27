@@ -161,7 +161,7 @@ fn people(a: Option<&mail_parser::Address<'_>>) -> Vec<Person> {
     .unwrap_or_default()
 }
 
-fn addr_list(a: Option<&mail_parser::Address<'_>>) -> (String, Vec<String>) {
+pub(crate) fn addr_list(a: Option<&mail_parser::Address<'_>>) -> (String, Vec<String>) {
     let Some(a) = a else { return (String::new(), Vec::new()) };
     let items: Vec<(String, String)> = a
         .iter()
@@ -181,6 +181,27 @@ fn addr_list(a: Option<&mail_parser::Address<'_>>) -> (String, Vec<String>) {
         .map(|(n, e)| if n.is_empty() { e.clone() } else { format!("\"{}\" <{e}>", n.replace('"', "")) })
         .collect();
     (display, full)
+}
+
+/// An attachment's content exactly as it was attached. mail-parser gives text
+/// parts converted to UTF-8 (lossily, without a charset), and for a nested
+/// message that isn't base64-encoded, the bytes of the whole outer message.
+pub(crate) fn attachment_bytes(msg: &Message<'_>, part: &mail_parser::MessagePart<'_>) -> Vec<u8> {
+    use mail_parser::Encoding;
+    use mail_parser::decoders::{base64::base64_decode, quoted_printable::quoted_printable_decode};
+    match &part.body {
+        PartType::Message(m) => m.raw_message().to_vec(),
+        PartType::Text(_) | PartType::Html(_) => {
+            let raw = msg.raw_message.get(part.offset_body as usize..part.offset_end as usize).unwrap_or_default();
+            match part.encoding {
+                Encoding::None => Some(raw.to_vec()),
+                Encoding::Base64 => base64_decode(raw),
+                Encoding::QuotedPrintable => quoted_printable_decode(raw),
+            }
+            .unwrap_or_else(|| part.contents().to_vec())
+        }
+        _ => part.contents().to_vec(),
+    }
 }
 
 /// Header fields shown at most; hostile mail can have any number.
@@ -215,6 +236,64 @@ pub fn header_fields(msg: &Message<'_>, raw: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The MIME content inside a message's PGP/MIME layers (encrypted, signed,
+/// signed-inside-encrypted); the message itself if there are none. What was
+/// found goes into `r`. `None` if decryption failed: `r.text` says why.
+pub(crate) async fn unwrap_pgp(raw: &[u8], gpg: &Gpg, r: &mut Rendered) -> Option<Vec<u8>> {
+    let parser = MessageParser::default();
+    let mut content: Vec<u8> = raw.to_vec();
+    for _ in 0..4 {
+        let Some(msg) = parser.parse(&content) else { break };
+        let root = &msg.parts[0];
+        let children = match &root.body {
+            PartType::Multipart(c) => c.clone(),
+            _ => break,
+        };
+        if ct_is(root, "multipart", "encrypted") {
+            r.encrypted = true;
+            let data = children.get(1).and_then(|&i| msg.parts.get(i as usize)).map(|p| p.contents().to_vec());
+            match data {
+                Some(ct) => match gpg.decrypt(&ct).await {
+                    Ok(d) => {
+                        if let Some(sig) = &d.signature {
+                            (r.signature, r.signature_text) = signature_state(sig);
+                        }
+                        content = d.plaintext;
+                        continue;
+                    }
+                    Err(e) => {
+                        r.decryption_failed = true;
+                        r.text = format!("This message is encrypted and could not be decrypted.\n\n{e}");
+                        return None;
+                    }
+                },
+                None => break,
+            }
+        } else if ct_is(root, "multipart", "signed")
+            && ct_param(root, "protocol").is_some_and(|p| p.eq_ignore_ascii_case("application/pgp-signature"))
+        {
+            let Some(boundary) = ct_param(root, "boundary") else { break };
+            let body = &content[root.offset_body as usize..(root.offset_end as usize).min(content.len())];
+            let raw_parts = split_multipart(body, boundary);
+            let sig = children.get(1).and_then(|&i| msg.parts.get(i as usize)).map(|p| p.contents().to_vec());
+            match (raw_parts.first(), sig) {
+                (Some(signed), Some(sig)) => {
+                    let signed = canonical_crlf(signed).into_owned();
+                    match gpg.verify_detached(&signed, &sig).await {
+                        Ok(s) => (r.signature, r.signature_text) = signature_state(&s),
+                        Err(e) => (r.signature, r.signature_text) = (SignatureState::Unknown, e.to_string()),
+                    }
+                    content = signed;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        break;
+    }
+    Some(content)
+}
+
 /// Render a raw message. Never fails: problems are shown in the document.
 pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
     let parser = MessageParser::default();
@@ -246,58 +325,10 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
         _ => Vec::new(),
     };
 
-    // Unwrap PGP/MIME layers (encrypted, signed, signed-inside-encrypted).
-    let mut content: Vec<u8> = raw.to_vec();
-    for _ in 0..4 {
-        let Some(msg) = parser.parse(&content) else { break };
-        let root = &msg.parts[0];
-        let children = match &root.body {
-            PartType::Multipart(c) => c.clone(),
-            _ => break,
-        };
-        if ct_is(root, "multipart", "encrypted") {
-            r.encrypted = true;
-            let data = children.get(1).and_then(|&i| msg.parts.get(i as usize)).map(|p| p.contents().to_vec());
-            match data {
-                Some(ct) => match opts.gpg.decrypt(&ct).await {
-                    Ok(d) => {
-                        if let Some(sig) = &d.signature {
-                            (r.signature, r.signature_text) = signature_state(sig);
-                        }
-                        content = d.plaintext;
-                        continue;
-                    }
-                    Err(e) => {
-                        r.decryption_failed = true;
-                        r.text = format!("This message is encrypted and could not be decrypted.\n\n{e}");
-                        r.text_doc = text_document(&r.text);
-                        return r;
-                    }
-                },
-                None => break,
-            }
-        } else if ct_is(root, "multipart", "signed")
-            && ct_param(root, "protocol").is_some_and(|p| p.eq_ignore_ascii_case("application/pgp-signature"))
-        {
-            let Some(boundary) = ct_param(root, "boundary") else { break };
-            let body = &content[root.offset_body as usize..(root.offset_end as usize).min(content.len())];
-            let raw_parts = split_multipart(body, boundary);
-            let sig = children.get(1).and_then(|&i| msg.parts.get(i as usize)).map(|p| p.contents().to_vec());
-            match (raw_parts.first(), sig) {
-                (Some(signed), Some(sig)) => {
-                    let signed = canonical_crlf(signed).into_owned();
-                    match opts.gpg.verify_detached(&signed, &sig).await {
-                        Ok(s) => (r.signature, r.signature_text) = signature_state(&s),
-                        Err(e) => (r.signature, r.signature_text) = (SignatureState::Unknown, e.to_string()),
-                    }
-                    content = signed;
-                    continue;
-                }
-                _ => break,
-            }
-        }
-        break;
-    }
+    let Some(content) = unwrap_pgp(raw, opts.gpg, &mut r).await else {
+        r.text_doc = text_document(&r.text);
+        return r;
+    };
 
     let Some(body) = parser.parse(&content) else {
         r.text = String::from_utf8_lossy(&content).into_owned();
@@ -351,10 +382,7 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
             .content_type()
             .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
             .unwrap_or_else(|| "application/octet-stream".into());
-        let data = match &a.body {
-            PartType::Message(m) => m.raw_message.to_vec(),
-            _ => a.contents().to_vec(),
-        };
+        let data = attachment_bytes(&body, a);
         r.attachments.push((AttachmentInfo { index: n as u32, filename, content_type, size: data.len() as u64 }, data));
     }
     for p in &body.parts {
@@ -388,7 +416,7 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
 
 /// The text body; HTML-only messages are converted to text. format=flowed is
 /// decoded.
-fn body_text(m: &Message<'_>) -> String {
+pub(crate) fn body_text(m: &Message<'_>) -> String {
     let flowed = m.text_body.iter().filter_map(|&i| m.parts.get(i as usize)).find_map(|p| match &p.body {
         PartType::Text(t) => {
             let ct = p.content_type();
