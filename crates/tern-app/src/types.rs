@@ -257,6 +257,14 @@ pub enum BodyFormat {
     Html,
 }
 
+/// How a message is signed and encrypted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CryptoMethod {
+    #[default]
+    OpenPgp,
+    Smime,
+}
+
 /// An outgoing message as entered in the composer. Address fields are
 /// free-form comma-separated lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +287,8 @@ pub struct Draft {
     /// Local file paths, or `tern-attachment:<hash>/<file name>` for
     /// attachments of the saved draft this was opened from.
     pub attachments: Vec<String>,
+    /// What `sign` and `encrypt` use.
+    pub method: CryptoMethod,
     pub sign: bool,
     pub encrypt: bool,
     /// A reply to or forward of encrypted mail: it quotes decrypted text, so
@@ -330,8 +340,13 @@ pub struct AccountInfo {
     pub name: String,
     pub email: String,
     pub sign_by_default: bool,
+    /// `[pgp] encrypt_when_possible`
     pub encrypt_when_possible: bool,
     pub has_pgp_key: bool,
+    /// `[smime] encrypt_when_possible`
+    pub smime_encrypt_when_possible: bool,
+    /// Has `[smime]`.
+    pub has_smime_key: bool,
     /// An archive folder pattern is configured.
     pub can_archive: bool,
     /// Has `[sieve]`: filters on the server can be edited.

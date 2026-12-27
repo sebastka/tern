@@ -101,9 +101,17 @@ private:
     QListWidget *m_attachments = nullptr;
     QCheckBox *m_sign = nullptr;
     QCheckBox *m_encrypt = nullptr;
+    // OpenPGP or S/MIME; only shown if the account has both.
+    QComboBox *m_method = nullptr;
+    QAction *m_methodAction = nullptr;
     QTimer *m_keyCheck = nullptr;   // debounces recipient key checks
     bool m_encryptTouched = false;  // the user toggled Encrypt: leave it alone
     bool m_encryptWhenPossible = false;
+    bool smime() const;
+    // Show what the account can do; `smime`: the method to select if it has both.
+    void setAccountKeys(bool smime);
+    // The account or the method changed.
+    void updateKeySettings();
     QString m_initialBody;
     // For modified(): the fields and body as opened or last saved.
     QStringList m_savedFields;

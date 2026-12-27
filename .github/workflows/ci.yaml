@@ -46,8 +46,11 @@ jobs:
           docker compose -f testenv/compose.yaml up -d
           timeout 90 bash -c 'until (echo > /dev/tcp/127.0.0.1/31143) 2>/dev/null; do sleep 1; done'
           timeout 90 bash -c 'until (echo > /dev/tcp/127.0.0.1/1025) 2>/dev/null; do sleep 1; done'
-      - name: Tests (unit, gpg, IMAP, SMTP, end-to-end)
+      - name: Install gpgsm
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends gpg gpg-agent gpgsm
+      - name: Tests (unit, gpg, gpgsm, IMAP, SMTP, end-to-end)
         env:
+          TERN_TEST_GPGSM: "1"
           TERN_TEST_IMAP: 127.0.0.1:31143
           TERN_TEST_SIEVE: 127.0.0.1:34190
           TERN_TEST_SMTP: 127.0.0.1:1025

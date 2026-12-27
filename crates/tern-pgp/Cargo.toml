@@ -1,6 +1,6 @@
 [package]
 name = "tern-pgp"
-description = "OpenPGP for Tern through the system gpg binary"
+description = "OpenPGP and S/MIME for Tern through the system gpg and gpgsm binaries"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

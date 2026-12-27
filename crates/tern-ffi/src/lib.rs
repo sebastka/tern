@@ -33,6 +33,8 @@ mod ffi {
         sign_by_default: bool,
         encrypt_when_possible: bool,
         has_pgp_key: bool,
+        smime_encrypt_when_possible: bool,
+        has_smime_key: bool,
         can_archive: bool,
         has_sieve: bool,
         compose_format: BodyFormat,
@@ -287,6 +289,8 @@ mod ffi {
         references: String,
         /// File paths, or `tern-attachment:<hash>/<file name>`.
         attachments: Vec<String>,
+        /// `sign` and `encrypt` use S/MIME, not OpenPGP.
+        smime: bool,
         sign: bool,
         encrypt: bool,
         /// Reply to or forward of encrypted mail: must stay encrypted.
@@ -387,7 +391,7 @@ mod ffi {
         fn prepare_reply(self: &App, key: &MessageKey, mode: ReplyMode);
         fn new_draft(self: &App, account: &str) -> Draft;
         fn mailto_draft(self: &App, account: &str, url: &str) -> Draft;
-        fn recipient_keys(self: &App, to: &str, cc: &str, bcc: &str) -> RecipientKeys;
+        fn recipient_keys(self: &App, smime: bool, to: &str, cc: &str, bcc: &str) -> RecipientKeys;
         fn send(self: &App, draft: Draft) -> u64;
         fn autosave_draft(self: &App, draft: Draft);
         fn save_draft(self: &App, draft: Draft) -> u64;
@@ -483,6 +487,10 @@ fn format_in(f: BodyFormat) -> app::BodyFormat {
     }
 }
 
+fn method_in(smime: bool) -> app::CryptoMethod {
+    if smime { app::CryptoMethod::Smime } else { app::CryptoMethod::OpenPgp }
+}
+
 fn draft_out(d: app::Draft) -> Draft {
     Draft {
         id: d.id,
@@ -493,6 +501,7 @@ fn draft_out(d: app::Draft) -> Draft {
         subject: d.subject,
         body: d.body,
         format: format_out(d.format),
+        smime: d.method == app::CryptoMethod::Smime,
         in_reply_to: d.in_reply_to,
         references: d.references,
         attachments: d.attachments,
@@ -522,6 +531,7 @@ fn draft_in(d: Draft) -> app::Draft {
         subject: d.subject,
         body: d.body,
         format: format_in(d.format),
+        method: method_in(d.smime),
         in_reply_to: d.in_reply_to,
         references: d.references,
         attachments: d.attachments,
@@ -718,6 +728,8 @@ impl App {
                 sign_by_default: a.sign_by_default,
                 encrypt_when_possible: a.encrypt_when_possible,
                 has_pgp_key: a.has_pgp_key,
+                smime_encrypt_when_possible: a.smime_encrypt_when_possible,
+                has_smime_key: a.has_smime_key,
                 can_archive: a.can_archive,
                 has_sieve: a.has_sieve,
                 compose_format: format_out(a.compose_format),
@@ -971,8 +983,8 @@ impl App {
         draft_out(self.0.mailto_draft(account, url))
     }
 
-    fn recipient_keys(&self, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
-        let k = self.0.recipient_keys(to, cc, bcc);
+    fn recipient_keys(&self, smime: bool, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
+        let k = self.0.recipient_keys(method_in(smime), to, cc, bcc);
         RecipientKeys { valid: k.valid, recipients: k.recipients, missing: k.missing }
     }
 

@@ -21,7 +21,7 @@ about what replaced what.
 | Multiple accounts per profile | Built-in settings editor |
 | Multiple profiles, chosen at startup | Plugin system |
 | Full offline operation | |
-| OpenPGP through the system `gpg` | |
+| OpenPGP through the system `gpg`, S/MIME through `gpgsm` | |
 
 **Desktop-agnostic:** Tern depends only on freedesktop specifications (XDG base
 directories, Secret Service, desktop notifications, XDG portals), never on
@@ -111,7 +111,7 @@ tern/
 │  ├─ tern-core/      # domain model, storage, sync engine
 │  ├─ tern-imap/      # IMAP backend (implements MailBackend), ManageSieve client
 │  ├─ tern-smtp/      # SMTP submission + outbox
-│  ├─ tern-pgp/       # gpg subprocess wrapper
+│  ├─ tern-pgp/       # gpg and gpgsm subprocess wrappers
 │  ├─ tern-config/    # config file parsing and validation
 │  ├─ tern-app/       # UI-agnostic facade: commands, events, view models
 │  └─ tern-ffi/       # cxx bridge over tern-app (staticlib for C++)
@@ -368,7 +368,7 @@ server.
   building, format conversion and HTML cleaning happen in Rust.
   *Changed:* this first said "plain text first, HTML compose postponed".
 
-## 11. OpenPGP: native gpg
+## 11. OpenPGP and S/MIME: native gpg and gpgsm
 
 **Decision:** Drive the **system `gpg` binary** directly as a subprocess. Don't
 link GPGME or Sequoia.
@@ -390,7 +390,10 @@ duplicating any of that.
 - **Subject:** sent inside the encrypted part (RFC 9788 header protection); servers see `[...]`. Can be turned off (`pgp.encrypt_subject`).
 - **Key lookup:** recipient keys come from the local keyring. WKD lookup
   (`gpg --locate-keys`) is optional. Autocrypt is postponed.
-- **S/MIME:** next, through `gpgsm` in the same way.
+- **S/MIME:** through `gpgsm` in the same way, with `[smime]` per account (a certificate belongs to one address). Send: `multipart/signed` and encrypted `application/pkcs7-mime` (RFC 8551), signed first, then encrypted. Read: also opaque signed messages.
+  - **Opening a message never asks, never uses the network and never changes what is trusted.** Without precautions, `gpgsm` does all three.
+  - A signature is good only if the certificate is trusted and was issued for the address in From.
+  - Encrypted mail without integrity protection never loads remote content, unless a good signature inside covers it.
 
 ## 12. JMAP: next
 

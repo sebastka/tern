@@ -256,6 +256,21 @@ the implementation deliberately does less than the architecture describes
   - Learnt subjects are kept in memory by blob, never in SQLite. The outbox index is in clear too: it says "encrypted message".
   - No copy of the subject is added to the text for clients without support ("legacy display"): it would show twice elsewhere.
 
+## S/MIME (`tern-pgp::smime`)
+
+- **No questions and no network while reading.** `gpgsm --verify` asks through pinentry whether to trust an unknown root certificate, even with `--batch`, and fetches revocation lists from an address in the sender's certificate (a read receipt for the sender). So everything except signing and decrypting runs with `--pinentry-mode error`, and everything with `--disable-dirmngr --disable-crl-checks` unless `gpgsm.crl_checks` is on.
+- **Never `--pinentry-mode loopback`:** `gpgsm` then marks unknown root certificates as trusted without asking (seen with 2.5.25). The tests use `error`, too.
+- **The certificate must be for the sender.** With OpenPGP, the user certifies keys. With S/MIME, a certificate from any trusted authority is valid, so a valid signature alone would let anybody with a certificate write as somebody else.
+- **Certificates in the keyring mean nothing:** `gpgsm` stores those of every message it verifies. Recipients are looked up `--with-validation`, only trusted ones count, and `gpgsm` checks again when encrypting (no equivalent of `--trust-model always`). Of several, the newest is used.
+- **Always AES-256-CBC when sending.** `gpgsm` 2.5 prefers GCM, but writes the bare nonce where RFC 5084 has a structure (`GCMParameters`), so OpenSSL can't read it, and `gpgsm` fails on correct GCM messages ("error getting IV"). Checked with OpenSSL 3.5 in both directions; CBC works. Worth switching once `gpgsm` is fixed. Until then, sign what you encrypt: only that reveals changes.
+- **Success of decryption is the exit code:** `DECRYPTION_OKAY` is missing for GCM. Changing any byte of the ciphertext or the tag gives an error.
+- **Malleable encryption (`EnvelopedData`, CBC) and "EFAIL":** remote content isn't loaded, not even for `allow_senders`. A good signature *inside* lifts this. One around the encrypted part doesn't, and isn't shown: somebody could change the ciphertext and sign it as themselves.
+- **The kind of a CMS object is read from its first bytes,** since `smime-type` is optional. The message list only has the header: it shows the lock for everything not marked as `signed-data`.
+- **Bcc is refused with encryption:** CMS names every recipient's certificate, and there is no hidden recipient as in OpenPGP. Sending separate copies would be the alternative; not done yet.
+- **`encrypt_subject` is off by default,** unlike for OpenPGP: S/MIME is mostly used with Outlook, which shows `[...]`. Replies to encrypted mail still protect the subject.
+- **Which method a new message uses:** what the original used, for replies; else OpenPGP, unless the account has only `[smime]` or gets `[pgp]` from the profile. Stored drafts are encrypted with the message's method if there is a key for it, else with the other.
+- **Tests** create their own authority with `gpgsm` alone, so no secret key is in the repository. They are skipped without `gpgsm`, but fail if `TERN_TEST_GPGSM` is set, as in CI.
+
 ## Rendering policy (`tern-app::render`)
 
 - **ammonia keeps `<style>` and `style=`:** most HTML mail is unreadable

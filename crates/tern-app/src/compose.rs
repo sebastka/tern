@@ -1,16 +1,16 @@
 //! Composing: address parsing, reply/forward templates and building the
-//! outgoing RFC 5322 message, signed and/or encrypted with PGP/MIME.
+//! outgoing RFC 5322 message, signed and/or encrypted with PGP/MIME or S/MIME.
 
 use mail_parser::MessageParser;
 use tern_core::headers::base_subject;
 use tern_core::model::Address;
-use tern_pgp::Gpg;
 use tern_smtp::mime::{self, Attachment, Headers};
 
+use crate::crypto::Crypto;
 use crate::drafts::{HELD_SCHEME, Held};
 use crate::format::{self, Signature, signature_block};
 use crate::render::Rendered;
-use crate::types::{BodyFormat, Draft, MessageKey, ReplyMode};
+use crate::types::{BodyFormat, CryptoMethod, Draft, MessageKey, ReplyMode};
 
 /// Parse a free-form address list ("Ann <a@x>, b@y, \"Doe, J\" <j@z>").
 pub fn parse_addresses(input: &str) -> Result<Vec<Address>, String> {
@@ -195,11 +195,12 @@ fn content_type_for(name: &str) -> &'static str {
     }
 }
 
-/// Identity and PGP settings of the sending account.
+/// Identity of the sending account, and its settings for the method the
+/// message uses.
 pub struct Sender<'a> {
     pub from: Address,
-    pub pgp_key: Option<&'a str>,
-    /// `[pgp] encrypt_subject`
+    /// `[pgp] key` or `[smime] key`
+    pub key: Option<&'a str>,
     pub encrypt_subject: bool,
 }
 
@@ -255,10 +256,29 @@ pub(crate) fn headers(draft: &Draft, from: &Address, to: Vec<Address>, cc: Vec<A
     }
 }
 
+fn signing_key<'a>(draft: &Draft, sender: &Sender<'a>) -> Result<&'a str, String> {
+    sender.key.ok_or_else(|| match draft.method {
+        CryptoMethod::OpenPgp => "no PGP key configured for signing".into(),
+        CryptoMethod::Smime => "no S/MIME certificate configured for signing".into(),
+    })
+}
+
+/// Sign a content entity, without encryption.
+async fn sign(draft: &Draft, sender: &Sender<'_>, crypto: &Crypto, content: &[u8]) -> Result<Vec<u8>, String> {
+    let key = signing_key(draft, sender)?;
+    let signed = match draft.method {
+        CryptoMethod::OpenPgp => {
+            crypto.gpg.sign_detached(content, key).await.map(|sig| mime::signed_entity(content, &sig))
+        }
+        CryptoMethod::Smime => crypto.smime_sign(content, key).await,
+    };
+    signed.map_err(|e| e.to_string())
+}
+
 pub async fn build(
     draft: &Draft,
     sender: &Sender<'_>,
-    gpg: &Gpg,
+    crypto: &Crypto,
     held: &Held,
     forwarded: Option<Vec<u8>>,
 ) -> Result<Built, String> {
@@ -270,6 +290,11 @@ pub async fn build(
     let recipients: Vec<String> = visible.iter().chain(&hidden).cloned().collect();
     if recipients.is_empty() {
         return Err("no recipients".into());
+    }
+    if draft.encrypt && draft.method == CryptoMethod::Smime && !hidden.is_empty() {
+        return Err("S/MIME shows every recipient's certificate to all others, so Bcc recipients would be visible. \
+                    Send them a separate message, or use OpenPGP."
+            .into());
     }
 
     let attachments = attachments(draft, held, forwarded)?;
@@ -303,16 +328,20 @@ pub async fn build(
         } else {
             content
         };
-        let keys = gpg.resolve_recipients(&visible).await.map_err(|e| e.to_string())?;
-        let hidden_keys = gpg.resolve_recipients(&hidden).await.map_err(|e| e.to_string())?;
-        let sign_key = if draft.sign { Some(sender.pgp_key.ok_or("no PGP key configured for signing")?) } else { None };
-        let armored =
-            gpg.encrypt(&content, &keys, &hidden_keys, sign_key, sender.pgp_key).await.map_err(|e| e.to_string())?;
-        mime::encrypted_entity(&armored)
+        if draft.method == CryptoMethod::Smime {
+            let signed = if draft.sign { sign(draft, sender, crypto, &content).await? } else { content };
+            crypto.smime_encrypt(&signed, &visible, sender.key).await.map_err(|e| e.to_string())?
+        } else {
+            let gpg = &crypto.gpg;
+            let keys = gpg.resolve_recipients(&visible).await.map_err(|e| e.to_string())?;
+            let hidden_keys = gpg.resolve_recipients(&hidden).await.map_err(|e| e.to_string())?;
+            let sign_key = if draft.sign { Some(signing_key(draft, sender)?) } else { None };
+            let armored =
+                gpg.encrypt(&content, &keys, &hidden_keys, sign_key, sender.key).await.map_err(|e| e.to_string())?;
+            mime::encrypted_entity(&armored)
+        }
     } else if draft.sign {
-        let key = sender.pgp_key.ok_or("no PGP key configured for signing")?;
-        let sig = gpg.sign_detached(&content, key).await.map_err(|e| e.to_string())?;
-        mime::signed_entity(&content, &sig)
+        sign(draft, sender, crypto, &content).await?
     } else {
         content
     };
@@ -393,9 +422,9 @@ mod tests {
 
     #[tokio::test]
     async fn builds_markdown_and_html_messages() {
-        let gpg = Gpg::new("gpg");
+        let gpg = Crypto::from(tern_pgp::Gpg::new("gpg"));
         let sender =
-            Sender { from: Address { name: None, email: "me@x.org".into() }, pgp_key: None, encrypt_subject: true };
+            Sender { from: Address { name: None, email: "me@x.org".into() }, key: None, encrypt_subject: true };
         let d = Draft {
             to: "a@x.org".into(),
             subject: "Hi".into(),
@@ -417,10 +446,10 @@ mod tests {
 
     #[tokio::test]
     async fn builds_plain_message() {
-        let gpg = Gpg::new("gpg");
+        let gpg = Crypto::from(tern_pgp::Gpg::new("gpg"));
         let sender = Sender {
             from: Address { name: Some("Me".into()), email: "me@x.org".into() },
-            pgp_key: None,
+            key: None,
             encrypt_subject: true,
         };
         let d = Draft {

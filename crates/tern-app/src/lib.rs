@@ -10,6 +10,7 @@ mod account;
 mod avatar;
 mod cache;
 pub mod compose;
+pub mod crypto;
 mod dbus;
 pub mod drafts;
 mod export;
@@ -39,9 +40,11 @@ use tern_core::lock::{LockError, ProfileLock};
 use tern_core::thread::ThreadRow;
 use tern_core::{Flags, ops};
 use tern_pgp::Gpg;
+use tern_pgp::smime::Gpgsm;
 use tracing::{info, warn};
 
 use crate::account::{AccountRt, Request};
+use crate::crypto::{Crypto, OwnKey};
 pub use crate::export::{ExportOptions, export_mail};
 use crate::hub::Hub;
 use crate::render::{RenderOptions, Rendered};
@@ -68,7 +71,7 @@ struct ProfileState {
     issues: Vec<String>,
     /// Problems in tern.toml.
     global_issues: Vec<String>,
-    /// Problems with the configured PGP keys in the gpg keyring.
+    /// Problems with the configured OpenPGP keys and S/MIME certificates.
     pgp_issues: Vec<String>,
     /// Sender pictures, cached in this profile's cache directory.
     avatars: Arc<avatar::Avatars>,
@@ -379,6 +382,7 @@ impl App {
             .iter()
             .map(|a| {
                 let pgp = a.pgp(&profile.config);
+                let smime = a.config.smime.as_ref();
                 AccountInfo {
                     id: a.id.clone(),
                     name: a.config.name.clone(),
@@ -386,6 +390,8 @@ impl App {
                     sign_by_default: pgp.is_some_and(|p| p.sign_by_default),
                     encrypt_when_possible: pgp.is_some_and(|p| p.encrypt_when_possible),
                     has_pgp_key: pgp.is_some(),
+                    smime_encrypt_when_possible: smime.is_some_and(|s| s.encrypt_when_possible),
+                    has_smime_key: smime.is_some(),
                     can_archive: a.archive(&profile.config).is_some(),
                     has_sieve: a.config.sieve.is_some(),
                     compose_format: a.compose_format(&profile.config, &self.inner.global_config()).into(),
@@ -730,8 +736,9 @@ impl App {
             let (fmt, sig) = inner.compose_settings(&key.account);
             let mut draft = compose::reply_template(&key, &r, mode, &acc.config.config.email, fmt, sig.as_ref());
             draft.id = tern_smtp::mime::random_token();
-            if inner.apply_pgp_defaults(&mut draft, r.encrypted) && !draft.encrypt {
-                draft.encrypt = inner.recipient_keys(&draft.to, &draft.cc, &draft.bcc).await.all_have_keys();
+            if inner.apply_crypto_defaults(&mut draft, r.encrypted, r.method) && !draft.encrypt {
+                draft.encrypt =
+                    inner.recipient_keys(draft.method, &draft.to, &draft.cc, &draft.bcc).await.all_have_keys();
             }
             inner.hub.emit(Event::ComposeReady(draft));
         });
@@ -750,7 +757,7 @@ impl App {
             format,
             ..Default::default()
         };
-        self.inner.apply_pgp_defaults(&mut d, false);
+        self.inner.apply_crypto_defaults(&mut d, false, None);
         d
     }
 
@@ -762,10 +769,11 @@ impl App {
     }
 
     /// Which recipients in the address fields (free-form, as typed) have an
-    /// encryption key in the local keyring. Quick (one local gpg call), for
-    /// the composer to follow `encrypt_when_possible` while the user types.
-    pub fn recipient_keys(&self, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
-        self.inner.rt.block_on(self.inner.recipient_keys(to, cc, bcc))
+    /// encryption key (or certificate) in the local keyring. Quick (one local
+    /// gpg call), for the composer to follow `encrypt_when_possible` while the
+    /// user types.
+    pub fn recipient_keys(&self, method: CryptoMethod, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
+        self.inner.rt.block_on(self.inner.recipient_keys(method, to, cc, bcc))
     }
 
     /// Convert a draft body when the user switches editor mode.
@@ -898,9 +906,12 @@ impl Inner {
         self.accounts().into_iter().find(|a| a.id == id)
     }
 
-    fn gpg(&self) -> Gpg {
+    fn crypto(&self) -> Crypto {
         let g = self.global.read().unwrap_or_else(|p| p.into_inner());
-        Gpg::new(g.gpg.program.clone()).with_wkd(g.gpg.wkd_lookup)
+        Crypto {
+            gpg: Gpg::new(g.gpg.program.clone()).with_wkd(g.gpg.wkd_lookup),
+            gpgsm: Gpgsm::new(g.gpgsm.program.clone()).with_crl_checks(g.gpgsm.crl_checks),
+        }
     }
 
     /// Start runtimes for `profile`'s accounts, reusing `keep` entries whose
@@ -928,16 +939,27 @@ impl Inner {
         accounts
     }
 
-    /// Check every account's `pgp.key` against the gpg keyring (exists,
-    /// valid, belongs to the account's address, secret keys reachable) and
+    /// Check every account's `pgp.key` and `smime.key` against the keyrings
+    /// (exists, valid, belongs to the account's address, secret keys reachable) and
     /// report problems with the configuration problems. Runs in the
     /// background: gpg may be slow, and the profile must open regardless.
     fn check_keys(self: &Arc<Self>) {
-        let checks: Vec<(String, String, String, bool)> = {
+        let (checks, certs) = {
             let p = lock(&self.profile);
             let Some(prof) = p.as_ref().and_then(|s| s.config.as_ref()) else { return };
             let dir = self.dirs.config.join("profiles").join(&prof.name);
-            prof.accounts
+            let certs: Vec<(String, String, String)> = prof
+                .accounts
+                .iter()
+                .filter_map(|a| {
+                    let key = &a.config.smime.as_ref()?.key;
+                    let file = dir.join("accounts").join(format!("{}.toml", a.id));
+                    let label = format!("{}: smime.key {key} ({})", file.display(), a.config.email);
+                    Some((label, key.clone(), a.config.email.clone()))
+                })
+                .collect();
+            let keys: Vec<(String, String, String, bool)> = prof
+                .accounts
                 .iter()
                 .filter_map(|a| {
                     let pgp = a.pgp(&prof.config)?;
@@ -950,14 +972,15 @@ impl Inner {
                     let label = format!("{}: pgp.key {} ({})", file.display(), pgp.key, a.config.email);
                     Some((label, pgp.key.clone(), a.config.email.clone(), pgp.sign_by_default))
                 })
-                .collect()
+                .collect();
+            (keys, certs)
         };
         let inner = self.clone();
         self.rt.spawn(async move {
-            let gpg = inner.gpg();
+            let crypto = inner.crypto();
             let mut found = Vec::new();
             for (label, key, email, sign) in checks {
-                match gpg.check_own_key(&key, &email, sign).await {
+                match crypto.gpg.check_own_key(&key, &email, sign).await {
                     Ok(problems) => found.extend(problems.into_iter().map(|p| format!("{label}: {p}"))),
                     Err(e) => {
                         // gpg can't run at all: one message is enough.
@@ -966,8 +989,17 @@ impl Inner {
                     }
                 }
             }
+            for (label, key, email) in certs {
+                match crypto.gpgsm.check_own_cert(crypto::cert_id(&key), &email).await {
+                    Ok(problems) => found.extend(problems.into_iter().map(|p| format!("{label}: {p}"))),
+                    Err(e) => {
+                        found.push(format!("gpgsm.program: {e}"));
+                        break;
+                    }
+                }
+            }
             for f in &found {
-                warn!("PGP key problem: {f}");
+                warn!("Encryption key problem: {f}");
             }
             let issues = {
                 let mut p = lock(&inner.profile);
@@ -1188,9 +1220,12 @@ impl Inner {
                 .as_ref()
                 .and_then(|p| p.config.as_ref())
                 .is_some_and(|p| p.config.remote_content.allows(&sender));
-        let gpg = self.gpg();
-        let opts =
-            RenderOptions { gpg: &gpg, allow_remote, url_base: format!("{URL_SCHEME}:/{}/{}", key.account, key.id) };
+        let crypto = self.crypto();
+        let opts = RenderOptions {
+            crypto: &crypto,
+            allow_remote,
+            url_base: format!("{URL_SCHEME}:/{}/{}", key.account, key.id),
+        };
         let r = Arc::new(render::render(&raw, &opts).await);
         if let Some(blob) = m.blob.filter(|_| r.subject_decrypted)
             && lock(&self.subjects).insert(blob, r.subject.clone()).as_ref() != Some(&r.subject)
@@ -1442,22 +1477,42 @@ impl Inner {
     /// Returns whether the account wants encryption when every recipient
     /// has a key (`encrypt_when_possible`): the caller decides that once
     /// the recipients are known (see [`Self::recipient_keys`]).
-    fn apply_pgp_defaults(&self, d: &mut Draft, replying_to_encrypted: bool) -> bool {
+    /// `original` is what the message replied to uses, if anything.
+    fn apply_crypto_defaults(
+        &self,
+        d: &mut Draft,
+        replying_to_encrypted: bool,
+        original: Option<CryptoMethod>,
+    ) -> bool {
         // Replies to encrypted mail stay encrypted, configured or not: the
         // quoted text was decrypted with the user's keyring.
         d.encryption_required = replying_to_encrypted;
         d.encrypt = replying_to_encrypted;
+        d.method = original.filter(|_| replying_to_encrypted).unwrap_or_default();
         let p = lock(&self.profile);
         let Some(profile) = p.as_ref().and_then(|p| p.config.as_ref()) else { return false };
         let Some(acc) = profile.account(&d.account) else { return false };
-        let Some(pgp) = acc.pgp(&profile.config) else { return false };
-        d.sign = pgp.sign_by_default;
-        pgp.encrypt_when_possible
+        let (pgp, smime) = (acc.pgp(&profile.config), acc.config.smime.as_ref());
+        if !replying_to_encrypted {
+            d.method = match (pgp, smime, original) {
+                (None, Some(_), _) | (Some(_), Some(_), Some(CryptoMethod::Smime)) => CryptoMethod::Smime,
+                // Only a default of the profile: the account's own setting wins.
+                (Some(_), Some(_), None) if acc.config.pgp.is_none() => CryptoMethod::Smime,
+                _ => CryptoMethod::OpenPgp,
+            };
+        }
+        let (sign, encrypt) = match d.method {
+            CryptoMethod::OpenPgp => pgp.map(|p| (p.sign_by_default, p.encrypt_when_possible)),
+            CryptoMethod::Smime => smime.map(|s| (s.sign_by_default, s.encrypt_when_possible)),
+        }
+        .unwrap_or_default();
+        d.sign = sign;
+        encrypt
     }
 
     /// Which recipients of the address fields have a key in the local
     /// keyring (no network lookup).
-    async fn recipient_keys(&self, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
+    async fn recipient_keys(&self, method: CryptoMethod, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
         let mut emails: Vec<String> = Vec::new();
         for field in [to, cc, bcc] {
             match compose::parse_addresses(field) {
@@ -1467,7 +1522,15 @@ impl Inner {
         }
         emails.sort();
         emails.dedup();
-        match self.gpg().without_local_key(&emails).await {
+        let found = self.crypto().without_key(method, &emails).await.map(|mut missing| {
+            if method == CryptoMethod::Smime {
+                // See `compose::build`: would be visible to the others.
+                let bcc = compose::parse_addresses(bcc).unwrap_or_default();
+                missing.extend(bcc.into_iter().map(|a| format!("{} (Bcc isn't possible with S/MIME)", a.email)));
+            }
+            missing
+        });
+        match found {
             Ok(missing) => RecipientKeys { valid: true, recipients: emails.len() as u32, missing },
             Err(e) => {
                 self.hub.error(format!("Cannot check recipient keys: {e}"));
@@ -1478,7 +1541,7 @@ impl Inner {
 
     /// The account a draft is written for, and its identity.
     fn identity(&self, account: &str) -> Result<Identity, String> {
-        let (from, pgp) = {
+        let (from, pgp, smime) = {
             let p = lock(&self.profile);
             let profile = p.as_ref().and_then(|p| p.config.as_ref()).ok_or("no profile open")?;
             let a = profile.account(account).ok_or("unknown account")?;
@@ -1486,13 +1549,11 @@ impl Inner {
                 name: a.display_name(&profile.config).map(str::to_owned),
                 email: a.config.email.clone(),
             };
-            (from, a.pgp(&profile.config).cloned())
+            (from, a.pgp(&profile.config).cloned(), a.config.smime.clone())
         };
         // Not inside the block above: `account()` takes the profile lock too.
         let acc = self.account(account).ok_or("account not running")?;
-        let encrypts = pgp.as_ref().is_some_and(|p| p.encrypt_when_possible);
-        let encrypt_subject = pgp.as_ref().is_none_or(|p| p.encrypt_subject);
-        Ok(Identity { acc, from, pgp_key: pgp.map(|p| p.key), encrypts, encrypt_subject })
+        Ok(Identity { acc, from, pgp, smime })
     }
 
     /// The message a draft forwards, unless it is attached already.
@@ -1516,12 +1577,18 @@ impl Inner {
     /// The key a draft's stored copies must be encrypted to, if they must:
     /// when the message will be encrypted, may still become so once it has
     /// recipients (`encrypt_when_possible`), or quotes decrypted text.
-    fn draft_key<'a>(draft: &Draft, who: &'a Identity) -> Result<Option<&'a str>, String> {
-        if !(draft.encrypt || draft.encryption_required || who.encrypts) {
+    fn draft_key<'a>(draft: &Draft, who: &'a Identity) -> Result<Option<OwnKey<'a>>, String> {
+        if !(draft.encrypt || draft.encryption_required || who.encrypts()) {
             return Ok(None);
         }
-        who.pgp_key.as_deref().map(Some).ok_or_else(|| {
-            "it is to be encrypted, but the account has no PGP key to encrypt the draft to (`[pgp]` in its configuration)"
+        // The copy is for the user alone: the other method will do, too.
+        let other = match draft.method {
+            CryptoMethod::OpenPgp => CryptoMethod::Smime,
+            CryptoMethod::Smime => CryptoMethod::OpenPgp,
+        };
+        who.key(draft.method).or_else(|| who.key(other)).map(Some).ok_or_else(|| {
+            "it is to be encrypted, but the account has no PGP key or S/MIME certificate to encrypt the draft to \
+             (`[pgp]` or `[smime]` in its configuration)"
                 .into()
         })
     }
@@ -1547,7 +1614,7 @@ impl Inner {
         let state = drafts::Autosave { draft: draft.clone(), source_blob, saved_blob };
         let mut data = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
         if let Some(key) = key {
-            data = self.gpg().encrypt(&data, &[], &[], None, Some(key)).await.map_err(|e| e.to_string())?;
+            data = self.crypto().encrypt_to_self(&data, key).await.map_err(|e| e.to_string())?;
         }
         self.write_autosave(&who.acc, &draft.id, &data, key.is_some(), revision).map_err(|e| e.to_string())
     }
@@ -1606,7 +1673,7 @@ impl Inner {
         let key = Self::draft_key(&draft, &who)?;
         let forwarded = self.forwarded(&draft)?;
         let held = self.held(&draft.id);
-        let raw = drafts::build(&draft, &who.from, &self.gpg(), &held, forwarded, key).await?;
+        let raw = drafts::build(&draft, &who.from, &self.crypto(), &held, forwarded, key).await?;
         if key.is_some() {
             lock(&self.subjects).insert(tern_core::blobs::hash(&raw), draft.subject.clone());
         }
@@ -1671,7 +1738,7 @@ impl Inner {
 
     /// Read a draft message and keep its attachments for the composer.
     async fn open_draft(&self, acc: &AccountRt, raw: &[u8], id: String) -> Result<Draft, String> {
-        let opened = drafts::open(raw, &self.gpg()).await?;
+        let opened = drafts::open(raw, &self.crypto()).await?;
         let mut draft = opened.draft;
         draft.id = id;
         draft.account = acc.id.clone();
@@ -1685,7 +1752,8 @@ impl Inner {
         if !opened.by_tern {
             // Another client's draft: this account's defaults, and what was
             // encrypted stays encrypted.
-            self.apply_pgp_defaults(&mut draft, opened.was_encrypted);
+            let method = opened.was_encrypted.then_some(draft.method);
+            self.apply_crypto_defaults(&mut draft, opened.was_encrypted, method);
         }
         let mut open = lock(&self.drafts);
         let o = open.entry(draft.id.clone()).or_default();
@@ -1713,7 +1781,7 @@ impl Inner {
         let saved = match acc.autosaves.load(id).map_err(|e| e.to_string())? {
             drafts::Leftover::Plain(s) => *s,
             drafts::Leftover::Encrypted(data) => {
-                let plain = self.gpg().decrypt(&data).await.map_err(|e| e.to_string())?.plaintext;
+                let plain = self.crypto().decrypt_own(&data).await.map_err(|e| e.to_string())?;
                 serde_json::from_slice(&plain).map_err(|e| e.to_string())?
             }
             drafts::Leftover::Message(raw) => {
@@ -1743,7 +1811,7 @@ impl Inner {
         };
         // Unreferenced once the draft was saved again: keep it from GC.
         acc.blobs.put(&raw).map_err(|e| e.to_string())?;
-        let opened = drafts::open(&raw, &self.gpg()).await?;
+        let opened = drafts::open(&raw, &self.crypto()).await?;
         let mut open = lock(&self.drafts);
         let o = open.entry(draft.id.clone()).or_default();
         o.held = Arc::new(opened.held);
@@ -1752,11 +1820,16 @@ impl Inner {
     }
 
     async fn send(&self, draft: Draft) -> Result<(), String> {
-        let Identity { acc, from, pgp_key: key, encrypt_subject, .. } = self.identity(&draft.account)?;
+        let who = self.identity(&draft.account)?;
+        let acc = &who.acc;
+        let key = who.key(draft.method).map(|k| k.key);
+        let encrypt_subject = match draft.method {
+            CryptoMethod::OpenPgp => who.pgp.as_ref().is_none_or(|p| p.encrypt_subject),
+            CryptoMethod::Smime => who.smime.as_ref().is_some_and(|s| s.encrypt_subject),
+        };
         let forwarded = self.forwarded(&draft)?.map(|f| f.raw);
-        let gpg = self.gpg();
-        let sender = compose::Sender { from, pgp_key: key.as_deref(), encrypt_subject };
-        let built = compose::build(&draft, &sender, &gpg, &self.held(&draft.id), forwarded).await?;
+        let sender = compose::Sender { from: who.from.clone(), key, encrypt_subject };
+        let built = compose::build(&draft, &sender, &self.crypto(), &self.held(&draft.id), forwarded).await?;
         if built.subject_hidden {
             // The copy in Sent has the same bytes.
             lock(&self.subjects).insert(tern_core::blobs::hash(&built.raw), draft.subject.clone());
@@ -1794,10 +1867,24 @@ impl Inner {
 struct Identity {
     acc: Arc<AccountRt>,
     from: tern_core::Address,
-    pgp_key: Option<String>,
-    /// `encrypt_when_possible`
-    encrypts: bool,
-    encrypt_subject: bool,
+    pgp: Option<tern_config::PgpConfig>,
+    smime: Option<tern_config::SmimeConfig>,
+}
+
+impl Identity {
+    fn key(&self, method: CryptoMethod) -> Option<OwnKey<'_>> {
+        let key = match method {
+            CryptoMethod::OpenPgp => self.pgp.as_ref().map(|p| p.key.as_str()),
+            CryptoMethod::Smime => self.smime.as_ref().map(|s| s.key.as_str()),
+        };
+        key.map(|key| OwnKey { method, key })
+    }
+
+    /// `encrypt_when_possible`, of either: the method can still be changed.
+    fn encrypts(&self) -> bool {
+        self.pgp.as_ref().is_some_and(|p| p.encrypt_when_possible)
+            || self.smime.as_ref().is_some_and(|s| s.encrypt_when_possible)
+    }
 }
 
 /// Marked as a draft, or in the Drafts folder (not every client sets the flag).

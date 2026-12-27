@@ -4,6 +4,16 @@ use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
 
 use crate::model::{Address, Envelope};
 
+/// S/MIME encrypted, as far as the header tells: `smime-type` is optional, but
+/// signed messages in this format nearly always have it.
+pub fn is_smime_encrypted(ct: &mail_parser::ContentType<'_>) -> bool {
+    ct.ctype().eq_ignore_ascii_case("application")
+        && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("pkcs7-mime") || s.eq_ignore_ascii_case("x-pkcs7-mime"))
+        && !ct
+            .attribute("smime-type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("signed-data") || t.eq_ignore_ascii_case("certs-only"))
+}
+
 /// Parse the header block of a message (also accepts a full message).
 /// `fallback_date` (INTERNALDATE) is used when `Date:` is missing or bogus.
 pub fn parse_envelope(raw: &[u8], fallback_date: Option<i64>) -> Envelope {
@@ -17,7 +27,7 @@ pub fn parse_envelope(raw: &[u8], fallback_date: Option<i64>) -> Envelope {
             let s = ct.subtype().unwrap_or("").to_ascii_lowercase();
             (
                 t == "multipart" && matches!(s.as_str(), "mixed" | "encrypted" | "signed"),
-                t == "multipart" && s == "encrypted",
+                (t == "multipart" && s == "encrypted") || is_smime_encrypted(ct),
             )
         }
         None => (false, false),
