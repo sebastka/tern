@@ -70,6 +70,10 @@ public:
     {
         post([t = qs(token)](EventBridge *b) { Q_EMIT b->raiseWindow(t); });
     }
+    void compose_mailto(rust::String url, rust::String token) const override
+    {
+        post([u = qs(url), t = qs(token)](EventBridge *b) { Q_EMIT b->composeMailto(u, t); });
+    }
     void avatar_ready(rust::String email, rust::Vec<std::uint8_t> image) const override
     {
         QByteArray data(reinterpret_cast<const char *>(image.data()), static_cast<qsizetype>(image.size()));

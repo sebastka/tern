@@ -27,6 +27,7 @@
 #include <QSignalBlocker>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QImageReader>
 #include <QScrollArea>
 #include <QStandardPaths>
@@ -35,6 +36,7 @@
 #include <QVBoxLayout>
 #include <QWebEngineContextMenuRequest>
 #include <QWebEngineProfile>
+#include <QWebEngineScript>
 #include <QWebEngineSettings>
 #include <QWebEngineUrlRequestJob>
 #include <QWebEngineUrlScheme>
@@ -318,6 +320,21 @@ MessageView::~MessageView()
     // profile before the page using it. Pages must go first.
     delete m_web;
     delete m_page;
+}
+
+void MessageView::scrollPage(bool down, const std::function<void()> &atEnd)
+{
+    // Runs in a world of its own: scripts in messages stay disabled.
+    const QString script = QStringLiteral("(() => { const e = document.scrollingElement; if (!e) return false;"
+                                          "const y = e.scrollTop;"
+                                          "e.scrollBy({top: %1 * 0.9 * innerHeight, behavior: 'instant'});"
+                                          "return Math.abs(e.scrollTop - y) >= 1; })()")
+                               .arg(down ? 1 : -1);
+    m_page->runJavaScript(script, QWebEngineScript::ApplicationWorld,
+                          [guard = QPointer(this), key = m_key, atEnd](const QVariant &scrolled) {
+                              if (guard && atEnd && guard->m_key == key && !scrolled.toBool())
+                                  atEnd();
+                          });
 }
 
 void MessageView::clear()

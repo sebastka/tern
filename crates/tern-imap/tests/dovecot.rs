@@ -54,7 +54,7 @@ impl Env {
         let events = Arc::new(Mutex::new(Vec::<SyncEvent>::new()));
         let ev = events.clone();
         let sink = move |e| ev.lock().unwrap().push(e);
-        let ctx = SyncContext { store: &self.store, blobs: &self.blobs, events: &sink, exclude: &[] };
+        let ctx = SyncContext { store: &self.store, blobs: &self.blobs, events: &sink, exclude: &|_| false };
         ctx.sync_account(b).await.unwrap()
     }
 

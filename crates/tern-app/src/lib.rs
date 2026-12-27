@@ -18,6 +18,7 @@ mod hub;
 mod logging;
 mod notify;
 pub mod render;
+mod search;
 mod sort;
 mod source;
 mod time;
@@ -94,12 +95,26 @@ struct ListState {
     folder: Option<FolderKey>,
     threaded: bool,
     query: String,
+    /// Search all folders of the account.
+    all_folders: bool,
     filter: ListFilter,
     /// With a filter on: rows already shown stay until the list is reopened
     /// (opening an unread message must not make it vanish).
     sticky: HashSet<i64>,
     rows: Vec<ThreadRow>,
     groups: Vec<ListGroup>,
+}
+
+impl ListState {
+    /// Does the list show messages of all folders? Only searches can.
+    fn everywhere(&self) -> bool {
+        self.all_folders && !self.query.is_empty()
+    }
+
+    /// The folder to read from the store, `None` for all.
+    fn scope(&self) -> Option<i64> {
+        self.folder.as_ref().filter(|_| !self.everywhere()).map(|f| f.folder)
+    }
 }
 
 struct Inner {
@@ -321,6 +336,18 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// Ask the process that has `profile` open to write to a `mailto:` link.
+    pub fn compose_existing(&self, profile: &str, url: &str, activation_token: &str) -> bool {
+        self.inner
+            .rt
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), dbus::compose_existing(profile, url, activation_token))
+                    .await
+            })
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+
     pub fn profile_name(&self) -> Option<String> {
         lock(&self.inner.profile).as_ref().map(|p| p.name.clone())
     }
@@ -379,7 +406,7 @@ impl App {
     pub fn folder_tree(&self) -> Vec<FolderNode> {
         let mut out = Vec::new();
         for acc in self.inner.accounts() {
-            let folders = acc.store.folders().unwrap_or_default();
+            let folders = tree::hide_excluded(acc.store.folders().unwrap_or_default(), |f| acc.excludes(f));
             let sent = acc.sent_folder_name().ok().flatten();
             tree::append_account(&mut out, &acc.id, &acc.config.config.name, &folders, sent.as_deref());
         }
@@ -387,13 +414,21 @@ impl App {
     }
 
     /// Make `folder` the current message list. An empty `query` lists all
-    /// messages, otherwise search results (flat). Rows are in the configured
-    /// order. Returns the row count.
-    pub fn open_list(&self, folder: FolderKey, threaded: bool, query: &str, filter: ListFilter) -> u32 {
+    /// messages, otherwise search results (flat), with `all_folders` from the
+    /// whole account. Rows are in the configured order. Returns the row count.
+    pub fn open_list(
+        &self,
+        folder: FolderKey,
+        threaded: bool,
+        query: &str,
+        all_folders: bool,
+        filter: ListFilter,
+    ) -> u32 {
         let mut l = lock(&self.inner.list);
         l.folder = Some(folder);
         l.threaded = threaded;
         l.query = query.trim().to_owned();
+        l.all_folders = all_folders;
         l.filter = filter;
         l.sticky.clear();
         self.inner.recompute_list(&mut l);
@@ -416,19 +451,21 @@ impl App {
 
     /// A window of the current list.
     pub fn list_rows(&self, offset: u32, count: u32) -> Vec<MessageRow> {
-        let (account, window) = {
+        let (account, window, everywhere) = {
             let l = lock(&self.inner.list);
             let Some(folder) = &l.folder else { return Vec::new() };
             let start = (offset as usize).min(l.rows.len());
             let end = (start + count as usize).min(l.rows.len());
-            (folder.account.clone(), l.rows[start..end].to_vec())
+            (folder.account.clone(), l.rows[start..end].to_vec(), l.everywhere())
         };
         let Some(acc) = self.inner.account(&account) else { return Vec::new() };
+        let folders = acc.store.folder_names().unwrap_or_default();
         window
             .iter()
             .filter_map(|r| {
                 let m = acc.store.message(r.id).ok().flatten()?;
                 let e = &m.envelope;
+                let (folder, role) = folders.get(&m.folder_id).cloned().unwrap_or_default();
                 Some(MessageRow {
                     key: MessageKey { account: account.clone(), id: m.id },
                     depth: r.depth,
@@ -444,6 +481,8 @@ impl App {
                     has_attachments: e.has_attachments,
                     encrypted: e.encrypted,
                     size: m.size,
+                    draft: role == Some(tern_core::FolderRole::Drafts),
+                    folder: if everywhere { folder } else { String::new() },
                 })
             })
             .collect()
@@ -457,6 +496,25 @@ impl App {
             return None;
         }
         l.rows.iter().position(|r| r.id == key.id).map(|i| i as u32)
+    }
+
+    /// The next unread message of the current list after (or before) index
+    /// `from`, going on at the other end. `None`: start at that end.
+    pub fn next_unread(&self, from: Option<u32>, forward: bool) -> Option<u32> {
+        let (account, scope, mut rows) = {
+            let l = lock(&self.inner.list);
+            (l.folder.as_ref()?.account.clone(), l.scope(), l.rows.iter().map(|r| r.id).collect::<Vec<_>>())
+        };
+        let unread = self.inner.account(&account)?.store.unread_ids(scope).ok()?;
+        let count = rows.len();
+        let mut from = from.map(|f| f as usize).filter(|f| *f < count);
+        if !forward {
+            rows.reverse();
+            from = from.map(|f| count - 1 - f);
+        }
+        let start = from.map_or(0, |f| f + 1);
+        let found = (start..count).chain(0..from.unwrap_or(0)).find(|&i| unread.contains(&rows[i]))?;
+        Some(if forward { found } else { count - 1 - found } as u32)
     }
 
     // ------------------------------------------------------------- messages
@@ -606,6 +664,13 @@ impl App {
         d
     }
 
+    /// A new draft with the recipients, subject and text of a `mailto:` link.
+    pub fn mailto_draft(&self, account: &str, url: &str) -> Draft {
+        let mut d = self.new_draft(account);
+        compose::apply_mailto(&mut d, url);
+        d
+    }
+
     /// Which recipients in the address fields (free-form, as typed) have an
     /// encryption key in the local keyring. Quick (one local gpg call), for
     /// the composer to follow `encrypt_when_possible` while the user types.
@@ -751,6 +816,7 @@ impl Inner {
     /// configuration is unchanged.
     fn start_accounts(&self, profile: &Profile, keep: &[Arc<AccountRt>]) -> Vec<Arc<AccountRt>> {
         let data = self.dirs.profile_data(&profile.name);
+        let index = self.dirs.profile_cache(&profile.name).join("search");
         let accounts: Vec<Arc<AccountRt>> = profile
             .accounts
             .iter()
@@ -758,7 +824,7 @@ impl Inner {
                 if let Some(existing) = keep.iter().find(|k| k.id == a.id && k.config == *a) {
                     return Some(existing.clone());
                 }
-                match account::start(&data, a.clone(), &profile.config, self.hub.clone(), &self.rt) {
+                match account::start(&data, &index, a.clone(), &profile.config, self.hub.clone(), &self.rt) {
                     Ok(rt) => Some(rt),
                     Err(e) => {
                         self.hub.error(format!("{}: cannot open local store: {e}", a.config.name));
@@ -894,6 +960,31 @@ impl Inner {
         self.hub.emit(Event::FolderTreeChanged);
     }
 
+    /// Messages matching `query` in their headers or text, newest first.
+    /// `folder`: `None` searches all folders shown in the folder tree.
+    fn search(&self, acc: &AccountRt, folder: Option<i64>, query: &str) -> Vec<i64> {
+        let blobs = acc.index.as_ref().map(|i| i.search(query)).unwrap_or_default();
+        let mut hits = acc
+            .store
+            .search(folder, query, &blobs)
+            .map_err(|e| warn!(account = %acc.id, "search: {e}"))
+            .unwrap_or_default();
+        if folder.is_none() {
+            // Gmail's "All Mail" and "Starred" show messages of other folders
+            // again: one result is enough.
+            use tern_core::FolderRole::{All, Flagged};
+            let folders = acc.store.folders().unwrap_or_default();
+            let excluded: HashSet<i64> = folders.iter().filter(|f| acc.excludes(f)).map(|f| f.id).collect();
+            let views: HashSet<i64> =
+                folders.iter().filter(|f| matches!(f.role, Some(All | Flagged))).map(|f| f.id).collect();
+            hits.retain(|h| !excluded.contains(&h.folder));
+            let elsewhere: HashSet<String> =
+                hits.iter().filter(|h| !views.contains(&h.folder)).filter_map(|h| h.blob.clone()).collect();
+            hits.retain(|h| !views.contains(&h.folder) || h.blob.as_ref().is_none_or(|b| !elsewhere.contains(b)));
+        }
+        hits.into_iter().map(|h| h.id).collect()
+    }
+
     fn recompute_list(&self, l: &mut ListState) {
         let Some(folder) = &l.folder else {
             l.rows.clear();
@@ -911,10 +1002,11 @@ impl Inner {
             (m.sort_by, m.sort_order, m.group_by_date)
         };
         let filtered = l.filter.any();
+        let scope = l.scope();
         // Sort fields (incl. flags) are needed to re-sort or to filter.
-        let inputs = (!sort::is_default(field, order) || filtered)
-            .then(|| acc.store.sort_inputs(folder.folder).unwrap_or_default());
-        let outgoing = is_outgoing(&acc, folder.folder);
+        let inputs =
+            (!sort::is_default(field, order) || filtered).then(|| acc.store.sort_inputs(scope).unwrap_or_default());
+        let outgoing = scope.is_some_and(|f| is_outgoing(&acc, f));
         // Store and threading give newest first; other orders re-sort.
         let custom = inputs.as_ref().filter(|_| !sort::is_default(field, order));
         let flat = |ids: Vec<i64>| -> Vec<ThreadRow> {
@@ -929,7 +1021,7 @@ impl Inner {
             let ids = if l.query.is_empty() {
                 acc.store.ids_by_date(folder.folder).unwrap_or_default()
             } else {
-                acc.store.search(Some(folder.folder), &l.query, 5000).unwrap_or_default()
+                self.search(&acc, scope, &l.query)
             };
             let by_id: HashMap<i64, &tern_core::store::SortInput> =
                 inputs.iter().flatten().map(|m| (m.id, m)).collect();
@@ -944,7 +1036,7 @@ impl Inner {
                 ids.into_iter().filter(|id| sticky.contains(id) || by_id.get(id).is_some_and(|m| matches(m))).collect(),
             )
         } else if !l.query.is_empty() {
-            flat(acc.store.search(Some(folder.folder), &l.query, 5000).unwrap_or_default())
+            flat(self.search(&acc, scope, &l.query))
         } else if threaded {
             let rows = tern_core::thread::thread(&acc.store.thread_inputs(folder.folder).unwrap_or_default());
             match custom {
@@ -958,7 +1050,7 @@ impl Inner {
             l.sticky = l.rows.iter().map(|r| r.id).collect();
         }
         l.groups = if group_by_date && field == tern_config::ListField::Date {
-            let dates = acc.store.dates(folder.folder).unwrap_or_default();
+            let dates = acc.store.dates(scope).unwrap_or_default();
             groups::date_groups(&l.rows, &dates, threaded, time::today())
         } else {
             Vec::new()
@@ -1618,7 +1710,10 @@ async fn ticker(weak: Weak<Inner>) {
         }
         let changed_count = {
             let mut l = lock(&inner.list);
-            let hit = l.folder.as_ref().is_some_and(|f| dirty.folders.contains(&(f.account.clone(), f.folder)));
+            let hit = l.folder.as_ref().is_some_and(|f| {
+                dirty.folders.iter().any(|(a, id)| *a == f.account && (*id == f.folder || l.everywhere()))
+                    || (!l.query.is_empty() && dirty.search.contains(&f.account))
+            });
             if hit {
                 inner.recompute_list(&mut l);
                 Some(l.rows.len() as u32)

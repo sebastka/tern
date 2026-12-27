@@ -36,6 +36,11 @@ pub fn hash(raw: &[u8]) -> BlobHash {
     blake3::hash(raw).to_hex().to_string()
 }
 
+/// Short key of a blob for the search index: the first 64 bits of its hash.
+pub fn short_key(h: &str) -> Option<u64> {
+    u64::from_str_radix(h.get(..16)?, 16).ok()
+}
+
 fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }

@@ -26,7 +26,6 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QTreeView>
-#include <QUrlQuery>
 #include <QWindow>
 
 #include <utility>
@@ -90,7 +89,8 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     });
 
     m_view = new MessageView(this);
-    connect(m_view, &MessageView::mailtoClicked, this, &MainWindow::openMailto);
+    connect(m_view, &MessageView::mailtoClicked, this,
+            [this](const QUrl &url) { openMailto(QString::fromLatin1(url.toEncoded())); });
 
     m_vsplit = new QSplitter(Qt::Vertical, this);
     m_vsplit->addWidget(m_list);
@@ -139,6 +139,12 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     });
     connect(b, &EventBridge::error, this, [this](const QString &text) { statusBar()->showMessage(text, 10000); });
     connect(b, &EventBridge::raiseWindow, this, &MainWindow::raiseFromOtherInstance);
+    connect(b, &EventBridge::composeMailto, this, [this](const QString &url, const QString &token) {
+        // The composer takes the focus, not this window.
+        if (!token.isEmpty())
+            qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
+        openMailto(url);
+    });
     connect(b, &EventBridge::playSound, this, [](const QString &sound) { playThemeSound(sound); });
     connect(b, &EventBridge::showMessage, this, &MainWindow::showNotifiedMessage);
 
@@ -187,6 +193,14 @@ void MainWindow::createActions()
         m_threaded = m_threadedAct->isChecked();
         reopenList();
     });
+    QAction *nextUnread = action(QStringLiteral("go-down"), tr("Next Unread"), QKeySequence(Qt::Key_N),
+                             [this] { goToUnread(true); });
+    QAction *previousUnread = action(QStringLiteral("go-up"), tr("Previous Unread"), QKeySequence(Qt::Key_P),
+                                 [this] { goToUnread(false); });
+    QAction *readOn = action({}, tr("Scroll or Next Unread"), QKeySequence(Qt::Key_Space),
+                             [this] { m_view->scrollPage(true, [this] { goToUnread(true); }); });
+    QAction *scrollUp = action({}, tr("Scroll Up"), QKeySequence(Qt::SHIFT | Qt::Key_Space),
+                               [this] { m_view->scrollPage(false); });
     m_threadedAct->setCheckable(true);
     m_threadedAct->setChecked(m_threaded);
     m_sourceAct = action(QStringLiteral("view-source"), tr("View Source"), QKeySequence(Qt::CTRL | Qt::Key_U),
@@ -198,6 +212,12 @@ void MainWindow::createActions()
     for (QAction *a : {m_archiveAct, m_deleteAct, m_markReadAct, m_markUnreadAct, m_flagAct, m_threadedAct}) {
         a->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         m_list->addAction(a);
+    }
+    // Reading keys work in the message too.
+    for (QAction *a : {nextUnread, previousUnread, readOn, scrollUp}) {
+        a->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+        m_list->addAction(a);
+        m_view->addAction(a);
     }
 
     QToolBar *tb = addToolBar(tr("Main"));
@@ -216,7 +236,7 @@ void MainWindow::createActions()
     tb->addAction(m_flagAct);
 
     m_search = new QLineEdit(this);
-    m_search->setPlaceholderText(tr("Search subject, sender, recipients…"));
+    m_search->setPlaceholderText(tr("Search messages…"));
     m_search->setClearButtonEnabled(true);
     m_search->setMaximumWidth(320);
     m_searchTimer = new QTimer(this);
@@ -243,6 +263,14 @@ void MainWindow::createActions()
     filter(QStringLiteral("flag"), tr("Flagged"), tr("Show only flagged messages"), &ffi::ListFilter::flagged);
     filter(QStringLiteral("mail-attachment"), tr("Attachments"), tr("Show only messages with attachments"),
            &ffi::ListFilter::attachments);
+    m_allFoldersAct = new QAction(QIcon::fromTheme(QStringLiteral("folder")), tr("All Folders"), this);
+    m_allFoldersAct->setCheckable(true);
+    m_allFoldersAct->setToolTip(tr("Search all folders of the account, not only this one"));
+    connect(m_allFoldersAct, &QAction::toggled, this, [this] {
+        if (!m_search->text().isEmpty())
+            reopenList();
+    });
+    tb->addAction(m_allFoldersAct);
     tb->addWidget(m_search);
     auto *focusSearch = new QAction(this);
     focusSearch->setShortcut(QKeySequence::Find);
@@ -260,6 +288,9 @@ void MainWindow::createActions()
                     &QWidget::close);
     QMenu *view = menuBar()->addMenu(tr("&View"));
     view->addAction(m_threadedAct);
+    view->addSeparator();
+    for (QAction *a : {nextUnread, previousUnread, readOn, scrollUp})
+        view->addAction(a);
     QMenu *msg = menuBar()->addMenu(tr("&Message"));
     for (QAction *a : {m_editDraftAct, m_replyAct, m_replyAllAct, m_forwardAct})
         msg->addAction(a);
@@ -300,6 +331,7 @@ void MainWindow::restoreState()
         m_threaded = m_settings->value(QStringLiteral("threaded")).toBool();
         m_threadedAct->setChecked(m_threaded);
     }
+    m_allFoldersAct->setChecked(m_settings->value(QStringLiteral("searchAllFolders"), false).toBool());
     if (!m_settings->contains(QStringLiteral("geometry")))
         resize(1280, 820);
 }
@@ -312,6 +344,7 @@ void MainWindow::saveState()
     m_settings->setValue(QStringLiteral("vsplit"), m_vsplit->saveState());
     saveListHeader();
     m_settings->setValue(QStringLiteral("threaded"), m_threaded);
+    m_settings->setValue(QStringLiteral("searchAllFolders"), m_allFoldersAct->isChecked());
     m_settings->setValue(QStringLiteral("allHeaders"), m_view->showsAllHeaders());
     saveListPosition();
     m_settings->setValue(QStringLiteral("lastFolderAccount"), m_folder.account);
@@ -589,8 +622,9 @@ void MainWindow::showNotifiedMessage(const Key &key, qint64 folder, const QStrin
 void MainWindow::reopenList()
 {
     const QString role = m_folderModel->data(m_folderModel->indexOf(m_folder), FolderModel::FolderRoleName).toString();
-    const bool outgoing = role == u"sent" || role == u"drafts";
-    m_listModel->open(m_folder.account, m_folder.folder, m_threaded, m_search->text(), outgoing, m_filter);
+    const bool allFolders = m_allFoldersAct->isChecked() && !m_search->text().trimmed().isEmpty();
+    const bool outgoing = !allFolders && (role == u"sent" || role == u"drafts");
+    m_listModel->open(m_folder.account, m_folder.folder, m_threaded, m_search->text(), allFolders, outgoing, m_filter);
     const Key shown = m_view->currentKey();
     if (shown.valid()) {
         const qint64 row = core().list_index_of(shown.toFfi());
@@ -638,6 +672,15 @@ void MainWindow::selectRow(int row, bool open)
     m_list->selectionModel()->setCurrentIndex(idx, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     m_restoring = false;
     m_list->scrollTo(idx);
+}
+
+void MainWindow::goToUnread(bool forward)
+{
+    const qint64 row = core().next_unread(m_listModel->coreIndex(m_list->currentIndex().row()), forward);
+    if (row >= 0)
+        selectRow(static_cast<int>(row), true);
+    else
+        statusBar()->showMessage(tr("No unread messages in this list"), 3000);
 }
 
 void MainWindow::messageActivated()
@@ -707,22 +750,29 @@ void MainWindow::updateActions()
 
 // ---------------------------------------------------------------- actions
 
+QString MainWindow::composeAccount()
+{
+    if (!m_folder.account.isEmpty())
+        return m_folder.account;
+    const auto accounts = core().accounts();
+    if (accounts.empty()) {
+        QMessageBox::information(this, tr("New Message"), tr("No account is configured."));
+        return {};
+    }
+    return qs(accounts[0].id);
+}
+
 void MainWindow::compose()
 {
-    QString account = m_folder.account;
-    if (account.isEmpty()) {
-        const auto accounts = core().accounts();
-        if (accounts.empty()) {
-            QMessageBox::information(this, tr("New Message"), tr("No account is configured."));
-            return;
-        }
-        account = qs(accounts[0].id);
-    }
-    openDraft(core().new_draft(rs(account)));
+    if (const QString account = composeAccount(); !account.isEmpty())
+        openDraft(core().new_draft(rs(account)));
 }
 
 bool MainWindow::inDrafts() const
 {
+    // A search in all folders lists drafts among other messages.
+    if (const Row *r = m_listModel->rowAt(m_list->currentIndex().row()))
+        return r->draft;
     return m_folderModel->data(m_folderModel->indexOf(m_folder), FolderModel::FolderRoleName).toString() == u"drafts";
 }
 
@@ -767,20 +817,14 @@ void MainWindow::openDraft(const ffi::Draft &draft)
     }
     auto *w = new ComposeWindow(draft);
     w->show();
+    w->raise();
+    w->activateWindow();
 }
 
-void MainWindow::openMailto(const QUrl &url)
+void MainWindow::openMailto(const QString &url)
 {
-    const QString account = m_folder.account;
-    if (account.isEmpty())
-        return;
-    ffi::Draft d = core().new_draft(rs(account));
-    const QUrlQuery q(url);
-    d.to = rs(url.path(QUrl::FullyDecoded));
-    d.cc = rs(q.queryItemValue(QStringLiteral("cc"), QUrl::FullyDecoded));
-    d.subject = rs(q.queryItemValue(QStringLiteral("subject"), QUrl::FullyDecoded));
-    d.body = rs(q.queryItemValue(QStringLiteral("body"), QUrl::FullyDecoded));
-    openDraft(d);
+    if (const QString account = composeAccount(); !account.isEmpty())
+        openDraft(core().mailto_draft(rs(account), rs(url)));
 }
 
 void MainWindow::reply(ffi::ReplyMode mode)

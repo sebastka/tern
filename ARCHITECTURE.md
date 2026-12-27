@@ -135,8 +135,7 @@ frontends planned, this keeps the second one cheap: it wraps the same API.
   structs and enums: strings, integers, vectors, IDs. No lifetimes, generics or
   trait objects cross the boundary. `cxx` maps these directly to C++ structs.
 - **Windowed list models.** Message lists are read by index range
-  (`rows(folder, offset, count)`) and announced with change events (inserted,
-  removed, updated ranges). This maps directly onto Qt's
+  (`rows(folder, offset, count)`). Changes are announced as a full reset with the new row count (inserted, removed and updated ranges may come later). This maps directly onto Qt's
   `QAbstractItemModel`/`QAbstractTableModel` (with `canFetchMore`/`fetchMore`)
   and later onto GTK's `gio::ListModel`.
 - **Shared rendering policy.** `tern-app` decides what is shown: sanitized HTML,
@@ -250,7 +249,7 @@ nature.
 | Config | `$XDG_CONFIG_HOME/tern/` | User-authored settings |
 | **Mail store** (messages, metadata, drafts, outbox) | `$XDG_DATA_HOME/tern/profiles/<p>/` | Irreplaceable user data: unsent mail and offline changes |
 | UI state, logs, last-used profile | `$XDG_STATE_HOME/tern/` | Persistent but unimportant, as the spec defines it |
-| Sender avatars (`avatars/`); later the full-text search index (§13). Rendered messages stay in memory. | `$XDG_CACHE_HOME/tern/profiles/<p>/` | Can be regenerated at any time |
+| Sender avatars (`avatars/`), the full-text search index (`search/`, §13). Rendered messages stay in memory. | `$XDG_CACHE_HOME/tern/profiles/<p>/` | Can be regenerated at any time |
 | Locks, IPC sockets | `$XDG_RUNTIME_DIR/tern/` | Lives only for the session |
 
 > Why not `$XDG_STATE_HOME` for mail? The spec reserves STATE for data that is
@@ -324,16 +323,13 @@ SQLite.
 user action is applied locally first, put into a queue and replayed against the
 server.
 
-- **IMAP extensions** we use when the server offers them: `IDLE`, `CONDSTORE`,
-  `QRESYNC`, `UIDPLUS`, `MOVE`, `SPECIAL-USE`, `LIST-STATUS`, `ESEARCH`,
-  `COMPRESS=DEFLATE`. We fall back gracefully on servers without them.
+- **IMAP extensions** we use when the server offers them: `IDLE`, `CONDSTORE`, `UIDPLUS`, `MOVE`, `SPECIAL-USE`. We fall back gracefully on servers without them. Not used yet: `LIST-STATUS` (would replace one `SELECT` per folder and poll), `QRESYNC`, `ESEARCH`, `COMPRESS=DEFLATE`.
 - **Sync strategy per folder:**
   1. Check UIDVALIDITY. If it changed, drop the folder's index and resync.
-  2. Use QRESYNC/CONDSTORE for flag changes and expunges. Without them, fall
-     back to UID diffing.
+  2. Find new and expunged messages by comparing UID lists, only if the message count or UIDNEXT changed. Use CONDSTORE for flag changes; without it, fetch all flags.
   3. Fetch headers and envelopes first, then bodies in the background.
      Everything is downloaded (full offline).
-- **IDLE** runs on the INBOX of each account, plus optional extra folders. The
+- **IDLE** runs on the INBOX of each account, plus optional extra folders (at most 10 in all, each takes a connection). The
   other folders are polled on an interval set in the config.
 - **Offline operation queue:** flag changes, moves, deletes and appends are
   stored in SQLite and replayed when the account is online again. Conflicts are
@@ -353,7 +349,7 @@ server.
 - **Threading** uses the JWZ algorithm (References/In-Reply-To), computed per folder.
 - **HTML mail**, the common policy decided in `tern-app` for both frontends:
   - HTML sanitized with `ammonia` in Rust before any web view sees it
-  - JavaScript disabled
+  - JavaScript disabled. The frontend's own scrolling (Space) runs in a separate script world that messages can't reach.
   - remote content (`http(s)`) blocked by default. It can be allowed per
     message, or permanently per sender through an allow-list in the config.
   - content served through a custom URL scheme (`tern-msg:`), never from
@@ -419,9 +415,10 @@ duplicating any of that.
 ## 13. Search
 
 - **Fast path:** SQLite FTS5 over envelope fields (from, to, subject).
-- **Full-text bodies:** `tantivy` index in `$XDG_CACHE_HOME`, built
-  incrementally. Since it can be regenerated, deleting the cache is always safe.
-- Server-side IMAP `SEARCH` as a fallback for folders not yet fully synced.
+- **Full-text bodies:** one `tantivy` index per account in `$XDG_CACHE_HOME`, built
+  incrementally. Since it can be regenerated, deleting the cache is always safe. Its documents are blobs (§8), so moves and flag changes don't touch it. Encrypted messages are indexed by subject and addresses only (§11).
+- **Scope:** the open folder, or all folders of the account.
+- Later: server-side IMAP `SEARCH` as a fallback for folders not yet fully synced.
 
 ## 14. Packaging
 

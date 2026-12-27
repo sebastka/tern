@@ -30,6 +30,8 @@ public:
     void raiseFromOtherInstance(const QString &activationToken);
     // A new-mail notification was clicked: show that message in its folder.
     void showNotifiedMessage(const Key &key, qint64 folder, const QString &activationToken);
+    // Open a composer for a (percent-encoded) mailto: link.
+    void openMailto(const QString &url);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -49,6 +51,8 @@ private:
     void saveListPosition();
     void restoreListPosition();
     void listChanged(quint32 count);
+    // Open the next or previous unread message of the list.
+    void goToUnread(bool forward);
     void messageActivated();
     void messageLoaded(const std::shared_ptr<ffi::MessageView> &view);
     void updateActions();
@@ -58,6 +62,9 @@ private:
     // `row` is a core index (as from list_index_of), not a view row.
     void selectRow(int row, bool open);
 
+    // Account to write from: the current folder's, else the first. Empty (and
+    // the user is told) if there is none.
+    QString composeAccount();
     void compose();
     void reply(ffi::ReplyMode mode);
     void deleteSelected();
@@ -65,7 +72,6 @@ private:
     void markRead(bool read);
     void toggleFlag();
     void viewSource();
-    void openMailto(const QUrl &url);
     // Open the selected message of a Drafts folder in the composer.
     void editDraft();
     bool inDrafts() const;
@@ -118,6 +124,8 @@ private:
     QAction *m_flagAct = nullptr;
     QAction *m_threadedAct = nullptr;
     QAction *m_sourceAct = nullptr;
+    // Searches cover all folders of the account.
+    QAction *m_allFoldersAct = nullptr;
 };
 
 } // namespace tern

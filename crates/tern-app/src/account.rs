@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,16 +18,17 @@ use tern_core::backend::{BackendError, MailBackend, WaitOutcome};
 use tern_core::blobs::BlobStore;
 use tern_core::store::Store;
 use tern_core::sync::{SyncContext, SyncEvent, SyncPhase};
-use tern_core::{Flags, FolderRole, MessageId, ops};
+use tern_core::{Flags, Folder, FolderRole, MessageId, ops};
 use tern_imap::{ImapBackend, ImapSettings, Security};
 use tern_smtp::{Outbox, SendError};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::drafts::Autosaves;
 use crate::hub::Hub;
+use crate::search::BodyIndex;
 use crate::types::{AccountState, MessageKey};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +52,11 @@ pub struct AccountRt {
     pub blobs: Arc<BlobStore>,
     pub outbox: Outbox,
     pub autosaves: Autosaves,
+    /// Full-text index; `None` if it can't be opened (only headers are searched).
+    pub index: Option<BodyIndex>,
+    /// The store changed: update `index`.
+    index_wake: Notify,
+    stopped: AtomicBool,
     /// Configured Sent folder (`sent_folder`, `/`-separated), resolved over
     /// account, profile and tern.toml. Kept current on config reloads.
     pub sent_folder: Mutex<Option<String>>,
@@ -104,6 +111,11 @@ impl AccountRt {
         }
     }
 
+    /// Is the folder excluded by the configuration (`[sync] exclude_folders`)?
+    pub fn excludes(&self, f: &Folder) -> bool {
+        self.config.config.sync.excludes(&f.name, f.delimiter.as_deref().unwrap_or("/"))
+    }
+
     /// The server's hierarchy delimiter (`/` until folders are known).
     pub fn delimiter(&self) -> tern_core::Result<String> {
         Ok(self.store.folders()?.iter().find_map(|f| f.delimiter.clone()).unwrap_or_else(|| "/".into()))
@@ -111,6 +123,7 @@ impl AccountRt {
 
     /// Stop all background tasks (connections are dropped).
     pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
         for t in self.tasks.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
             t.abort();
         }
@@ -128,6 +141,7 @@ fn security(t: TlsMode) -> (Security, tern_smtp::Security) {
 /// Open the account's storage and start its tasks.
 pub fn start(
     data_dir: &Path,
+    index_dir: &Path,
     account: Account,
     profile: &ProfileConfig,
     hub: Arc<Hub>,
@@ -139,6 +153,9 @@ pub fn start(
     let blobs = Arc::new(BlobStore::open(dir.join("blobs"), compression)?);
     let outbox = Outbox::open(dir.join("outbox"))?;
     let autosaves = Autosaves::open(dir.join("drafts"))?;
+    let index = BodyIndex::open(&index_dir.join(&account.id))
+        .map_err(|e| warn!(account = %account.id, "no full-text search: {e}"))
+        .ok();
     let (tx, rx) = mpsc::unbounded_channel();
     let acc = Arc::new(AccountRt {
         id: account.id.clone(),
@@ -147,17 +164,22 @@ pub fn start(
         blobs,
         outbox,
         autosaves,
+        index,
+        index_wake: Notify::new(),
+        stopped: AtomicBool::new(false),
         sent_folder: Mutex::new(None),
         tx: tx.clone(),
         tasks: Mutex::new(Vec::new()),
     });
+    let indexer = rt.spawn(update_index(acc.clone(), hub.clone()));
+    acc.tasks.lock().expect("fresh mutex").push(indexer);
     let worker = Worker {
         acc: acc.clone(),
         hub,
         rx,
         imap_password: None,
         smtp_password: None,
-        idle_started: false,
+        idle: BTreeSet::new(),
         rt: rt.clone(),
     };
     let handle = rt.spawn(worker.run());
@@ -191,13 +213,50 @@ pub fn start(
     Ok(acc)
 }
 
+/// Keep the full-text index up to date with the store.
+async fn update_index(acc: Arc<AccountRt>, hub: Arc<Hub>) {
+    const FIRST_RETRY: Duration = Duration::from_secs(10);
+    let mut retry = FIRST_RETRY;
+    // What was downloaded before.
+    acc.index_wake.notify_one();
+    loop {
+        acc.index_wake.notified().await;
+        // More may follow at once.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let a = acc.clone();
+        let r = tokio::task::spawn_blocking(move || match &a.index {
+            Some(index) => index.update(&a.store, &a.blobs, &a.stopped),
+            None => Ok(0),
+        })
+        .await;
+        match r {
+            Ok(Ok(changes)) => {
+                retry = FIRST_RETRY;
+                if changes > 0 {
+                    hub.search_dirty(&acc.id);
+                }
+            }
+            // E.g. still in use by this account's previous run, which is
+            // stopping after a configuration change.
+            Ok(Err(e)) => {
+                warn!(account = %acc.id, "{e}");
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(Duration::from_secs(3600));
+                acc.index_wake.notify_one();
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 struct Worker {
     acc: Arc<AccountRt>,
     hub: Arc<Hub>,
     rx: mpsc::UnboundedReceiver<Request>,
     imap_password: Option<String>,
     smtp_password: Option<String>,
-    idle_started: bool,
+    /// Folders with an IDLE task.
+    idle: BTreeSet<String>,
     rt: tokio::runtime::Handle,
 }
 
@@ -229,6 +288,10 @@ impl From<BackendError> for Failure {
     }
 }
 
+/// Folders watched with IDLE per account, INBOX included. Each takes a
+/// connection, and servers limit those (Gmail: 15 per account).
+const MAX_IDLE: usize = 10;
+
 const MIN_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(600);
 
@@ -257,7 +320,9 @@ impl Worker {
                 reqs.insert(r);
             }
             let full = reqs.contains(&Request::Sync);
-            match self.handle(&mut backend, reqs).await {
+            let result = self.handle(&mut backend, reqs).await;
+            self.acc.index_wake.notify_one();
+            match result {
                 Ok(()) => {
                     backoff = MIN_BACKOFF;
                     // Only a completed full sync proves we are up to date.
@@ -379,9 +444,9 @@ impl Worker {
         if full {
             self.full_sync(b).await?;
         }
-        if !self.idle_started && b.caps().idle {
-            self.idle_started = true;
-            self.start_idle(b).await;
+        // Again after a full sync: there may be new folders to watch.
+        if b.caps().idle && (full || self.idle.is_empty()) {
+            self.start_idle().await?;
         }
         Ok(())
     }
@@ -428,7 +493,8 @@ impl Worker {
 
     async fn full_sync(&mut self, b: &mut ImapBackend) -> Result<(), Failure> {
         let events = self.events();
-        let exclude = self.acc.config.config.sync.exclude_folders.clone();
+        let acc = self.acc.clone();
+        let exclude = move |f: &Folder| acc.excludes(f);
         let store = self.acc.store.clone();
         let blobs = self.acc.blobs.clone();
         let ctx = SyncContext { store: &store, blobs: &blobs, events: &events, exclude: &exclude };
@@ -440,6 +506,7 @@ impl Worker {
         }
         for f in &folders {
             ctx.fetch_bodies(b, f).await?;
+            self.acc.index_wake.notify_one();
             self.interleave(b).await?;
         }
         self.hub.progress_done(&self.acc.id);
@@ -448,8 +515,11 @@ impl Worker {
 
     async fn sync_one(&mut self, b: &mut ImapBackend, name: &str) -> Result<(), Failure> {
         let Some(folder) = self.acc.store.folder_by_name(name)? else { return Ok(()) };
+        if self.acc.excludes(&folder) {
+            return Ok(());
+        }
         let events = self.events();
-        let ctx = SyncContext { store: &self.acc.store, blobs: &self.acc.blobs, events: &events, exclude: &[] };
+        let ctx = SyncContext { store: &self.acc.store, blobs: &self.acc.blobs, events: &events, exclude: &|_| false };
         ctx.sync_folder(b, &folder).await?;
         ctx.fetch_bodies(b, &folder).await?;
         Ok(())
@@ -588,16 +658,27 @@ impl Worker {
         Ok(())
     }
 
-    async fn start_idle(&mut self, b: &ImapBackend) {
-        let _ = b;
-        let Ok(settings) = self.imap_settings().await else { return };
-        let mut folders = vec!["INBOX".to_owned()];
-        for f in &self.acc.config.config.sync.idle_folders {
-            if !folders.contains(f) {
-                folders.push(f.clone());
+    /// Watch INBOX and the folders matching `idle_folders`, as far as they
+    /// aren't watched yet.
+    async fn start_idle(&mut self) -> Result<(), Failure> {
+        let settings = self.imap_settings().await?;
+        let sync = &self.acc.config.config.sync;
+        let mut folders: Vec<Folder> = self.acc.store.folders()?;
+        folders.retain(|f| {
+            f.selectable
+                && !self.acc.excludes(f)
+                && (f.role == Some(FolderRole::Inbox) || sync.idles(&f.name, f.delimiter.as_deref().unwrap_or("/")))
+        });
+        folders.sort_by_key(|f| f.role != Some(FolderRole::Inbox));
+        for folder in folders.into_iter().map(|f| f.name) {
+            if self.idle.contains(&folder) {
+                continue;
             }
-        }
-        for folder in folders {
+            if self.idle.len() >= MAX_IDLE {
+                warn!(account = %self.acc.id, "idle_folders matches more than {MAX_IDLE} folders; the rest are polled");
+                break;
+            }
+            self.idle.insert(folder.clone());
             let settings = settings.clone();
             let tx = self.acc.tx.clone();
             let account = self.acc.id.clone();
@@ -621,5 +702,6 @@ impl Worker {
             });
             self.acc.tasks.lock().unwrap_or_else(|p| p.into_inner()).push(handle);
         }
+        Ok(())
     }
 }

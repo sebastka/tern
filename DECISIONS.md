@@ -225,7 +225,7 @@ the implementation deliberately does less than the architecture describes
 
 - The signature files for `--verify` are written to a temp file (they aren't
   secret). Plaintext only ever goes through pipes.
-- **Encrypting adds the sender's own key** as a hidden recipient, so the
+- **Encrypting adds the sender's own key** as a normal recipient, so the
   Sent copy stays readable. **Bcc recipients are hidden recipients**
   (`--hidden-recipient`), so To/Cc can't see their key ids.
 - **`--trust-model always` when encrypting:** the fingerprints come from
@@ -264,6 +264,14 @@ the implementation deliberately does less than the architecture describes
 - **Rendered messages are cached in memory** (the last 8). Attachments and
   `cid:` parts are served from this cache, so decrypted content is never
   written anywhere.
+
+## Full-text search (`tern-app::search`)
+
+- **Subject, people and text in one field:** the words of a query may be spread over them. Words match by their beginning, without case or accents, as in the SQLite index of the headers, which still covers messages that aren't downloaded yet.
+- **The index only returns 64-bit prefixes of blob hashes**, from a fast field; the store turns them into messages. Folders, flags and dates stay in SQLite only.
+- **Updated after each sync** by comparing the blobs the store refers to with those in the index, so it can't drift. The writer (and its lock) only exists during an update.
+- **HTML is reduced to words** with `mail-parser`, not `html2text`: layout doesn't matter, and hidden text (head, styles) is left out.
+- **Results from all folders** leave out copies in "All Mail" and "Starred" (Gmail) when the message is found in another folder too.
 
 ## Application facade (`tern-app`)
 
@@ -430,9 +438,8 @@ the implementation deliberately does less than the architecture describes
 - **Missing icon themes** (bare Hyprland, Xvfb): the message list falls back
   to Unicode glyphs (★ ● ↩ 📎 🔒) when the theme has no mail icons.
 - **Single-letter shortcuts** (A, M, S, T) only work while the message list
-  has focus, so typing in the search field isn't hijacked.
-- **No mailto: handler in the desktop file yet:** forwarding a `mailto:` to an
-  already running instance needs a D-Bus method; postponed.
+  has focus, so typing in the search field isn't hijacked. The reading keys (Space, N, P) work in the message too.
+- **`mailto:` links from other applications:** the desktop file registers Tern as a handler (`tern <url>`). A running Tern gets the link through the D-Bus method `Compose(url, activation_token)`, next to `Raise`. If Tern would ask for a profile, any running one is used. Only `to`, `cc`, `bcc`, `subject` and `body` are read: a web page must not be able to attach files.
 
 ## Verification so far
 
