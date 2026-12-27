@@ -114,6 +114,8 @@ private:
     QStringList fields() const;
     QTimer *m_autosave = nullptr;
     QLabel *m_saveState = nullptr;
+    // It says "Draft saved", which is true until the next change.
+    bool m_showsSaved = false;
     bool m_done = false;          // sent, saved or discarded: just close
     bool m_closeWhenSaved = false;
     quint64 m_pending = 0; // request id while the core builds the message
