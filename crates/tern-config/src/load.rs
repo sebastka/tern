@@ -94,9 +94,24 @@ impl Notifications {
     /// Does new mail in `folder` (server name; levels separated by
     /// `delimiter`) notify?
     pub fn watches(&self, folder: &str, delimiter: &str) -> bool {
-        let any = |patterns: &[String]| patterns.iter().any(|p| folder_matches(p, folder, delimiter));
-        any(&self.folders) && !any(&self.exclude_folders)
+        any_matches(&self.folders, folder, delimiter) && !any_matches(&self.exclude_folders, folder, delimiter)
     }
+}
+
+impl SyncConfig {
+    /// Is `folder` (server name) watched with IDLE, besides INBOX?
+    pub fn idles(&self, folder: &str, delimiter: &str) -> bool {
+        any_matches(&self.idle_folders, folder, delimiter)
+    }
+
+    /// Is `folder` (server name) left out of sync and of the folder tree?
+    pub fn excludes(&self, folder: &str, delimiter: &str) -> bool {
+        any_matches(&self.exclude_folders, folder, delimiter)
+    }
+}
+
+fn any_matches(patterns: &[String], folder: &str, delimiter: &str) -> bool {
+    patterns.iter().any(|p| folder_matches(p, folder, delimiter))
 }
 
 /// Match a folder pattern from the config against a server folder name:
@@ -226,14 +241,17 @@ fn first_duplicate<T: PartialEq + std::fmt::Debug>(items: &[T]) -> Option<&T> {
 }
 
 fn validate_notifications(n: &NotificationsConfig, push: &mut impl FnMut(String)) {
-    for (key, patterns) in [("folders", &n.folders), ("exclude_folders", &n.exclude_folders)] {
-        for p in patterns.iter().flatten() {
-            let base = if p == "*" { "" } else { p.strip_suffix("/*").unwrap_or(p) };
-            if p != "*" && base.split('/').any(|l| l.trim().is_empty()) {
-                push(format!("notifications.{key}: {p:?} has an empty folder level"));
-            } else if base.contains('*') {
-                push(format!("notifications.{key}: {p:?}: `*` only works alone or as a last `/*`"));
-            }
+    validate_patterns("notifications.folders", n.folders.as_deref().unwrap_or_default(), push);
+    validate_patterns("notifications.exclude_folders", n.exclude_folders.as_deref().unwrap_or_default(), push);
+}
+
+fn validate_patterns(key: &str, patterns: &[String], push: &mut impl FnMut(String)) {
+    for p in patterns {
+        let base = if p == "*" { "" } else { p.strip_suffix("/*").unwrap_or(p) };
+        if p != "*" && base.split('/').any(|l| l.trim().is_empty()) {
+            push(format!("{key}: {p:?} has an empty folder level"));
+        } else if base.contains('*') {
+            push(format!("{key}: {p:?}: `*` only works alone or as a last `/*`"));
         }
     }
 }
@@ -437,6 +455,8 @@ fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &
     if c.sync.poll_interval_secs < 30 {
         push("sync.poll_interval_secs must be at least 30".into());
     }
+    validate_patterns("sync.idle_folders", &c.sync.idle_folders, &mut push);
+    validate_patterns("sync.exclude_folders", &c.sync.exclude_folders, &mut push);
 }
 
 fn looks_like_address(s: &str) -> bool {
@@ -742,5 +762,27 @@ encrypt_when_possible = true
         assert!(r.allows("news@LWN.net"));
         assert!(r.allows("a@b.c"));
         assert!(!r.allows("x@b.c"));
+    }
+
+    #[test]
+    fn sync_folder_patterns() {
+        let sync = SyncConfig {
+            idle_folders: vec!["Lists/work".into()],
+            exclude_folders: vec!["Spam".into(), "Old/*".into()],
+            ..Default::default()
+        };
+        for d in ["/", "."] {
+            assert!(sync.idles(&format!("Lists{d}work"), d) && !sync.idles("Lists", d));
+            assert!(sync.excludes("Spam", d) && sync.excludes(&format!("Old{d}2019"), d) && !sync.excludes("INBOX", d));
+        }
+        // The server's own name, as these settings took before.
+        let sync = SyncConfig { idle_folders: vec!["Lists.work".into()], ..Default::default() };
+        assert!(sync.idles("Lists.work", "."));
+
+        let t = tempfile::tempdir().unwrap();
+        let bad = ACCOUNT.replace("[imap]", "[sync]\nexclude_folders = [\"Li*\"]\n\n[imap]");
+        write(t.path(), "profiles/p/accounts/a.toml", &bad);
+        let e = load_profile(t.path(), "p").unwrap_err();
+        assert!(e.to_string().contains("sync.exclude_folders"), "{e}");
     }
 }

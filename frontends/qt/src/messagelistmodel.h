@@ -25,6 +25,9 @@ struct Row {
     bool hasAttachments = false;
     bool encrypted = false;
     quint32 size = 0;
+    bool draft = false;
+    // Set when the list covers all folders.
+    QString folder;
 };
 
 class MessageListModel : public QAbstractTableModel {
@@ -43,8 +46,8 @@ public:
     int sectionOf(Column column) const { return static_cast<int>(m_columns.indexOf(column)); }
 
     // Switch to a folder (empty account = no list).
-    void open(const QString &account, qint64 folder, bool threaded, const QString &query, bool showRecipients,
-              ffi::ListFilter filter);
+    void open(const QString &account, qint64 folder, bool threaded, const QString &query, bool allFolders,
+              bool showRecipients, ffi::ListFilter filter);
     // The core reports the list changed: reset, keeping no stale rows.
     void reload(quint32 count);
 

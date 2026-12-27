@@ -1,7 +1,8 @@
 //! Single instance per profile (ARCHITECTURE.md §6): the process owning a
 //! profile exports `Raise` on the session bus; a second `tern` for the same
 //! profile calls it and exits. The XDG activation token is passed along so
-//! Wayland compositors let the existing window take focus.
+//! Wayland compositors let the existing window take focus. `Compose` does the
+//! same for a clicked `mailto:` link.
 
 use std::sync::Arc;
 
@@ -27,11 +28,24 @@ impl Raiser {
         tracing::info!("another instance asked to raise the window");
         (self.sink)(Event::RaiseWindow { activation_token });
     }
+
+    fn compose(&self, url: String, activation_token: String) {
+        tracing::info!("another instance passed on a mailto: link");
+        (self.sink)(Event::ComposeMailto { url, activation_token });
+    }
 }
 
 /// Claim the profile's bus name and serve `Raise`. Keep the connection alive.
 pub async fn serve(profile: &str, sink: Arc<dyn Fn(Event) + Send + Sync>) -> zbus::Result<zbus::Connection> {
     zbus::connection::Builder::session().name(bus_name(profile)).serve_at(OBJECT_PATH, Raiser { sink }).build().await
+}
+
+/// Ask the instance owning `profile` to write to a `mailto:` link.
+pub async fn compose_existing(profile: &str, url: &str, activation_token: &str) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let args = (url, activation_token);
+    conn.call_method(Some(bus_name(profile).as_str()), OBJECT_PATH, Some(INTERFACE), "Compose", &args).await?;
+    Ok(())
 }
 
 /// Ask the instance owning `profile` to raise its window.

@@ -25,7 +25,7 @@ void MessageListModel::setColumns(const QList<Column> &columns)
 }
 
 void MessageListModel::open(const QString &account, qint64 folder, bool threaded, const QString &query,
-                            bool showRecipients, ffi::ListFilter filter)
+                            bool allFolders, bool showRecipients, ffi::ListFilter filter)
 {
     beginResetModel();
     m_pages.clear();
@@ -35,7 +35,7 @@ void MessageListModel::open(const QString &account, qint64 folder, bool threaded
         core().close_list();
         m_count = 0;
     } else {
-        m_count = core().open_list(rs(account), folder, threaded, rs(query), filter);
+        m_count = core().open_list(rs(account), folder, threaded, rs(query), allFolders, filter);
     }
     loadGroups();
     endResetModel();
@@ -120,7 +120,7 @@ const Row *MessageListModel::rowAt(int viewRow) const
         for (const auto &r : fetched) {
             rows << Row{Key::from(r.key), r.depth,     r.thread_size, r.date,        qs(r.from),
                         qs(r.to),         qs(r.subject), r.unread,    r.flagged,     r.answered,
-                        r.forwarded,      r.has_attachments, r.encrypted, r.size};
+                        r.forwarded,      r.has_attachments, r.encrypted, r.size, r.draft, qs(r.folder)};
         }
         if (m_pageOrder.size() >= MaxPages)
             m_pages.remove(m_pageOrder.takeFirst());
@@ -198,6 +198,9 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
                 s.prepend(QString(static_cast<qsizetype>(qMin<quint32>(r->depth, 12)) * 3, u' ') + QStringLiteral("↳ "));
             if (r->threadSize > 1)
                 s += QStringLiteral("  [%1]").arg(r->threadSize);
+            // In front: a long subject is cut at the end.
+            if (!r->folder.isEmpty())
+                s.prepend(r->folder + QStringLiteral(" › "));
             return s;
         }
         case Column::Correspondent:

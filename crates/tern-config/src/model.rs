@@ -383,11 +383,12 @@ pub struct PgpConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct SyncConfig {
-    /// Folders watched with IDLE in addition to INBOX.
+    /// Folders watched with IDLE in addition to INBOX: patterns, as in
+    /// `[notifications]`.
     pub idle_folders: Vec<String>,
     /// Polling interval for all other folders, in seconds.
     pub poll_interval_secs: u64,
-    /// Folders never synced (IMAP names).
+    /// Folders neither synced nor shown, same patterns.
     pub exclude_folders: Vec<String>,
 }
 

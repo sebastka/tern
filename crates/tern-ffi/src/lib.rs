@@ -66,6 +66,9 @@ mod ffi {
         has_attachments: bool,
         encrypted: bool,
         size: u32,
+        draft: bool,
+        /// Only when the list covers all folders.
+        folder: String,
     }
 
     #[derive(Clone)]
@@ -273,6 +276,7 @@ mod ffi {
         fn last_profile(self: &App) -> String;
         fn open_profile(self: &App, name: &str) -> OpenResult;
         fn raise_existing(self: &App, profile: &str, activation_token: &str) -> bool;
+        fn compose_existing(self: &App, profile: &str, url: &str, activation_token: &str) -> bool;
         fn close_profile(self: &App);
         fn profile_name(self: &App) -> String;
         fn config_issues(self: &App) -> Vec<String>;
@@ -282,13 +286,23 @@ mod ffi {
         fn list_layout(self: &App) -> ListLayout;
 
         fn folder_tree(self: &App) -> Vec<FolderNode>;
-        fn open_list(self: &App, account: &str, folder: i64, threaded: bool, query: &str, filter: ListFilter) -> u32;
+        fn open_list(
+            self: &App,
+            account: &str,
+            folder: i64,
+            threaded: bool,
+            query: &str,
+            all_folders: bool,
+            filter: ListFilter,
+        ) -> u32;
         fn list_groups(self: &App) -> Vec<ListGroup>;
         fn close_list(self: &App);
         fn list_count(self: &App) -> u32;
         fn list_rows(self: &App, offset: u32, count: u32) -> Vec<MessageRow>;
         /// -1 if not in the current list.
         fn list_index_of(self: &App, key: &MessageKey) -> i64;
+        /// `from` -1: from the start (or end); returns -1 if there is none.
+        fn next_unread(self: &App, from: i64, forward: bool) -> i64;
 
         fn open_message(self: &App, key: &MessageKey, allow_remote: bool);
         fn resource(self: &App, url: &str) -> Resource;
@@ -303,6 +317,7 @@ mod ffi {
 
         fn prepare_reply(self: &App, key: &MessageKey, mode: ReplyMode);
         fn new_draft(self: &App, account: &str) -> Draft;
+        fn mailto_draft(self: &App, account: &str, url: &str) -> Draft;
         fn recipient_keys(self: &App, to: &str, cc: &str, bcc: &str) -> RecipientKeys;
         fn send(self: &App, draft: Draft) -> u64;
         fn autosave_draft(self: &App, draft: Draft);
@@ -330,6 +345,7 @@ mod ffi {
         fn send_result(self: &EventSink, ok: bool, text: String);
         fn error(self: &EventSink, text: String);
         fn raise_window(self: &EventSink, activation_token: String);
+        fn compose_mailto(self: &EventSink, url: String, activation_token: String);
         /// A sender picture was found for `email` (PNG/JPEG/GIF).
         fn avatar_ready(self: &EventSink, email: String, image: Vec<u8>);
         /// A freedesktop sound theme event id, e.g. `message-new-email`.
@@ -512,6 +528,7 @@ fn deliver(sink: &EventSink, e: app::Event) {
         app::Event::SendResult { ok, text } => sink.send_result(ok, text),
         app::Event::Error { text } => sink.error(text),
         app::Event::RaiseWindow { activation_token } => sink.raise_window(activation_token),
+        app::Event::ComposeMailto { url, activation_token } => sink.compose_mailto(url, activation_token),
         app::Event::AvatarReady { email, image } => sink.avatar_ready(email, image),
         app::Event::PlaySound { sound } => sink.play_sound(sound),
         app::Event::ShowMessage { key, folder, activation_token } => {
@@ -557,6 +574,10 @@ impl App {
 
     fn raise_existing(&self, profile: &str, activation_token: &str) -> bool {
         self.0.raise_existing(profile, activation_token)
+    }
+
+    fn compose_existing(&self, profile: &str, url: &str, activation_token: &str) -> bool {
+        self.0.compose_existing(profile, url, activation_token)
     }
 
     fn close_profile(&self) {
@@ -634,10 +655,18 @@ impl App {
             .collect()
     }
 
-    fn open_list(&self, account: &str, folder: i64, threaded: bool, query: &str, filter: ListFilter) -> u32 {
+    fn open_list(
+        &self,
+        account: &str,
+        folder: i64,
+        threaded: bool,
+        query: &str,
+        all_folders: bool,
+        filter: ListFilter,
+    ) -> u32 {
         let filter =
             app::ListFilter { unread: filter.unread, flagged: filter.flagged, attachments: filter.attachments };
-        self.0.open_list(app::FolderKey { account: account.to_owned(), folder }, threaded, query, filter)
+        self.0.open_list(app::FolderKey { account: account.to_owned(), folder }, threaded, query, all_folders, filter)
     }
 
     fn list_groups(&self) -> Vec<ListGroup> {
@@ -686,12 +715,18 @@ impl App {
                 has_attachments: r.has_attachments,
                 encrypted: r.encrypted,
                 size: r.size,
+                draft: r.draft,
+                folder: r.folder,
             })
             .collect()
     }
 
     fn list_index_of(&self, key: &MessageKey) -> i64 {
         self.0.list_index_of(&key_in(key)).map(i64::from).unwrap_or(-1)
+    }
+
+    fn next_unread(&self, from: i64, forward: bool) -> i64 {
+        self.0.next_unread(u32::try_from(from).ok(), forward).map(i64::from).unwrap_or(-1)
     }
 
     fn open_message(&self, key: &MessageKey, allow_remote: bool) {
@@ -775,6 +810,10 @@ impl App {
 
     fn new_draft(&self, account: &str) -> Draft {
         draft_out(self.0.new_draft(account))
+    }
+
+    fn mailto_draft(&self, account: &str, url: &str) -> Draft {
+        draft_out(self.0.mailto_draft(account, url))
     }
 
     fn recipient_keys(&self, to: &str, cc: &str, bcc: &str) -> RecipientKeys {

@@ -11,6 +11,7 @@
 #include <QMessageBox>
 
 #include <algorithm>
+#include <utility>
 
 using namespace tern;
 
@@ -62,7 +63,15 @@ int main(int argc, char *argv[])
     QCommandLineOption profileOpt(QStringList{QStringLiteral("p"), QStringLiteral("profile")},
                                   QStringLiteral("Open <name> without asking."), QStringLiteral("name"));
     parser.addOption(profileOpt);
+    parser.addPositionalArgument(QStringLiteral("mailto"), QStringLiteral("Write to a mailto: link."),
+                                 QStringLiteral("[mailto:…]"));
     parser.process(app);
+    const QString mailto = parser.positionalArguments().value(0);
+    if (!mailto.isEmpty() && !mailto.startsWith(u"mailto:", Qt::CaseInsensitive)) {
+        qCritical("tern: not a mailto: link: %s", qUtf8Printable(mailto));
+        return 2;
+    }
+    const QString token = qEnvironmentVariable("XDG_ACTIVATION_TOKEN");
 
     // The bridge must outlive the core: core events are queued to it until
     // Core::shutdown() returns.
@@ -86,6 +95,20 @@ int main(int argc, char *argv[])
     }
 
     QString profile = qs(info.auto_profile);
+    if (!mailto.isEmpty()) {
+        // Prefer a running Tern: for the profile that would open, else (when
+        // it would ask) for any, the last used one first.
+        QStringList running{profile};
+        if (profile.isEmpty()) {
+            running = profiles;
+            const QString last = qs(core().last_profile());
+            if (running.removeOne(last))
+                running.prepend(last);
+        }
+        for (const QString &p : std::as_const(running))
+            if (core().compose_existing(rs(p), rs(mailto), rs(token)))
+                return 0;
+    }
     if (profile.isEmpty()) {
         ProfilePicker picker(profiles, qs(core().last_profile()));
         if (picker.exec() != QDialog::Accepted || picker.selected().isEmpty())
@@ -97,8 +120,8 @@ int main(int argc, char *argv[])
     if (!opened.ok) {
         if (opened.already_running) {
             // Single instance per profile: hand over to the running one.
-            const QString token = qEnvironmentVariable("XDG_ACTIVATION_TOKEN");
-            if (core().raise_existing(rs(profile), rs(token)))
+            if (mailto.isEmpty() ? core().raise_existing(rs(profile), rs(token))
+                                 : core().compose_existing(rs(profile), rs(mailto), rs(token)))
                 return 0;
         }
         QMessageBox::critical(nullptr, QStringLiteral("Tern"), qs(opened.message));
@@ -107,6 +130,8 @@ int main(int argc, char *argv[])
     quitWithLastWindow();
     MainWindow window(profile);
     window.show();
+    if (!mailto.isEmpty())
+        window.openMailto(mailto);
     const int rc = app.exec();
     core().close_profile();
     // Attachments opened during this session (see MessageView).

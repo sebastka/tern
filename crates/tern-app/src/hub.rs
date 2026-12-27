@@ -13,6 +13,8 @@ pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 pub struct Dirty {
     pub tree: bool,
     pub folders: BTreeSet<(String, i64)>,
+    /// Accounts whose full-text index changed.
+    pub search: BTreeSet<String>,
     /// (account, folder label) → (done, total)
     pub progress: BTreeMap<(String, String), (u32, u32)>,
     pub bodies: Vec<MessageKey>,
@@ -53,6 +55,13 @@ impl Hub {
         self.with(|d| {
             d.tree = true;
             d.folders.insert((account.to_owned(), folder));
+        });
+    }
+
+    /// Searches may find more (or fewer) messages now.
+    pub fn search_dirty(&self, account: &str) {
+        self.with(|d| {
+            d.search.insert(account.to_owned());
         });
     }
 

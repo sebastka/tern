@@ -50,8 +50,8 @@ pub struct SyncContext<'a> {
     pub store: &'a Store,
     pub blobs: &'a BlobStore,
     pub events: &'a (dyn Fn(SyncEvent) + Send + Sync),
-    /// Folder names never synced.
-    pub exclude: &'a [String],
+    /// Folders never synced.
+    pub exclude: &'a (dyn Fn(&Folder) -> bool + Send + Sync),
 }
 
 const HEADER_BATCH: usize = 250;
@@ -60,10 +60,6 @@ const BODY_BATCH: usize = 25;
 impl SyncContext<'_> {
     fn emit(&self, e: SyncEvent) {
         (self.events)(e);
-    }
-
-    fn excluded(&self, name: &str) -> bool {
-        self.exclude.iter().any(|e| e == name)
     }
 
     /// Refresh the folder list.
@@ -83,7 +79,7 @@ impl SyncContext<'_> {
     /// Folders to sync, INBOX first, then by name.
     pub fn sync_order(&self) -> Result<Vec<Folder>> {
         let mut folders: Vec<Folder> =
-            self.store.folders()?.into_iter().filter(|f| f.selectable && !self.excluded(&f.name)).collect();
+            self.store.folders()?.into_iter().filter(|f| f.selectable && !(self.exclude)(f)).collect();
         folders.sort_by_key(|f| (f.role != Some(FolderRole::Inbox), f.name.clone()));
         Ok(folders)
     }

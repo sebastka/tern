@@ -117,6 +117,20 @@ pub struct SortInput {
     pub encrypted: bool,
 }
 
+/// A message found by [`Store::search`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub id: MessageId,
+    pub folder: FolderId,
+    pub date: i64,
+    pub blob: Option<String>,
+}
+
+/// SQL condition for one folder, or all of them; the folder is parameter 1.
+fn in_folder(folder: Option<FolderId>) -> &'static str {
+    if folder.is_some() { "folder_id = ?1" } else { "?1 IS NULL" }
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// Highest op id given out. SQLite reuses the id of a deleted last row,
@@ -224,6 +238,25 @@ impl Store {
         )?;
         let rows = st.query_map([], folder_from_row)?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Folder id → name with `/` between levels, and role (without the
+    /// message counts of [`Self::folders`]).
+    pub fn folder_names(&self) -> Result<HashMap<FolderId, (String, Option<FolderRole>)>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT id, name, delimiter, role FROM folders")?;
+        let v = st
+            .query_map([], |r| {
+                let (name, delimiter): (String, Option<String>) = (r.get(1)?, r.get(2)?);
+                let name = match delimiter.as_deref() {
+                    Some(d) if !d.is_empty() => name.replace(d, "/"),
+                    _ => name,
+                };
+                let role: Option<String> = r.get(3)?;
+                Ok((r.get(0)?, (name, role.as_deref().and_then(FolderRole::parse))))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
     }
 
     pub fn folder(&self, id: FolderId) -> Result<Option<Folder>> {
@@ -436,22 +469,25 @@ impl Store {
         Ok(v)
     }
 
-    /// Message id → date (Unix seconds) for a folder, for date sections.
-    pub fn dates(&self, folder: FolderId) -> Result<HashMap<MessageId, i64>> {
+    /// Message id → date (Unix seconds) for a folder (or all), for date
+    /// sections.
+    pub fn dates(&self, folder: Option<FolderId>) -> Result<HashMap<MessageId, i64>> {
         let conn = self.conn();
-        let mut st = conn.prepare("SELECT id, date FROM messages WHERE folder_id = ?1 AND (flags & 8) = 0")?;
+        let mut st =
+            conn.prepare(&format!("SELECT id, date FROM messages WHERE {} AND (flags & 8) = 0", in_folder(folder)))?;
         let v = st.query_map([folder], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(v)
     }
 
     /// The fields message lists can be sorted by, for all messages of a
-    /// folder.
-    pub fn sort_inputs(&self, folder: FolderId) -> Result<Vec<SortInput>> {
+    /// folder (or of all folders).
+    pub fn sort_inputs(&self, folder: Option<FolderId>) -> Result<Vec<SortInput>> {
         let conn = self.conn();
-        let mut st = conn.prepare(
+        let mut st = conn.prepare(&format!(
             "SELECT id, date, subject, from_text, to_text, size, flags, has_attachments, encrypted FROM messages
-             WHERE folder_id = ?1 AND (flags & 8) = 0",
-        )?;
+             WHERE {} AND (flags & 8) = 0",
+            in_folder(folder)
+        ))?;
         let v = st
             .query_map([folder], |r| {
                 Ok(SortInput {
@@ -470,21 +506,61 @@ impl Store {
         Ok(v)
     }
 
-    /// Full-text search over subject/from/to (FTS5). `folder` restricts the
-    /// result. Results are newest first.
-    pub fn search(&self, folder: Option<FolderId>, query: &str, limit: usize) -> Result<Vec<MessageId>> {
-        let q = fts_query(query);
-        if q.is_empty() {
-            return Ok(Vec::new());
-        }
+    /// Unread messages of a folder (or of all folders).
+    pub fn unread_ids(&self, folder: Option<FolderId>) -> Result<HashSet<MessageId>> {
         let conn = self.conn();
-        let mut st = conn.prepare(
-            "SELECT m.id FROM messages_fts f JOIN messages m ON m.id = f.rowid
-             WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR m.folder_id = ?2) AND (m.flags & 8) = 0
-             ORDER BY m.date DESC LIMIT ?3",
-        )?;
-        let v = st.query_map(params![q, folder, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut st =
+            conn.prepare(&format!("SELECT id FROM messages WHERE {} AND (flags & 9) = 0", in_folder(folder)))?;
+        let v = st.query_map([folder], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(v)
+    }
+
+    /// Messages whose subject, senders or recipients match `query` (FTS5), or
+    /// whose blob is in `blobs` ([`crate::blobs::short_key`]s found by the
+    /// full-text index). `folder` restricts the result. Newest first.
+    pub fn search(&self, folder: Option<FolderId>, query: &str, blobs: &HashSet<u64>) -> Result<Vec<SearchHit>> {
+        let hit = |r: &Row<'_>| Ok(SearchHit { id: r.get(0)?, folder: r.get(1)?, date: r.get(2)?, blob: r.get(3)? });
+        let mut hits: HashMap<MessageId, SearchHit> = HashMap::new();
+        let conn = self.conn();
+        let q = fts_query(query);
+        if !q.is_empty() {
+            let mut st = conn.prepare(
+                "SELECT m.id, m.folder_id, m.date, m.blob FROM messages_fts f JOIN messages m ON m.id = f.rowid
+                 WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR m.folder_id = ?2) AND (m.flags & 8) = 0",
+            )?;
+            for h in st.query_map(params![q, folder], hit)? {
+                let h = h?;
+                hits.insert(h.id, h);
+            }
+        }
+        // Few blobs: look each one up. Many: reading the table once is faster.
+        const LOOKUPS: usize = 2000;
+        if blobs.len() <= LOOKUPS {
+            let mut st = conn.prepare(
+                "SELECT id, folder_id, date, blob FROM messages
+                 WHERE blob >= ?1 AND blob < ?1 || 'g' AND (?2 IS NULL OR folder_id = ?2) AND (flags & 8) = 0",
+            )?;
+            for key in blobs {
+                for h in st.query_map(params![format!("{key:016x}"), folder], hit)? {
+                    let h = h?;
+                    hits.insert(h.id, h);
+                }
+            }
+        } else {
+            let mut st = conn.prepare(&format!(
+                "SELECT id, folder_id, date, blob FROM messages WHERE {} AND blob IS NOT NULL AND (flags & 8) = 0",
+                in_folder(folder)
+            ))?;
+            for h in st.query_map([folder], hit)? {
+                let h = h?;
+                if h.blob.as_deref().and_then(crate::blobs::short_key).is_some_and(|k| blobs.contains(&k)) {
+                    hits.insert(h.id, h);
+                }
+            }
+        }
+        let mut hits: Vec<SearchHit> = hits.into_values().collect();
+        hits.sort_unstable_by_key(|h| std::cmp::Reverse((h.date, h.id)));
+        Ok(hits)
     }
 
     pub fn referenced_blobs(&self) -> Result<HashSet<String>> {
@@ -819,12 +895,25 @@ mod tests {
         s.confirm_local(newest.id, None).unwrap();
         assert_eq!(s.apply_remote_flags(inbox, &remote).unwrap(), 1);
 
-        assert_eq!(s.search(Some(inbox), "quart", 10).unwrap().len(), 1);
-        assert_eq!(s.search(None, "ann", 10).unwrap().len(), 2);
-        assert_eq!(s.search(None, "\"", 10).unwrap().len(), 0);
+        let search = |folder, q: &str, blobs: &[u64]| {
+            let hits = s.search(folder, q, &blobs.iter().copied().collect()).unwrap();
+            hits.into_iter().map(|h| h.id).collect::<Vec<_>>()
+        };
+        assert_eq!(search(Some(inbox), "quart", &[]), [ids[1]]);
+        assert_eq!(search(None, "ann", &[]), ids);
+        assert!(search(None, "\"", &[]).is_empty());
+        // Found by the text of the body, with few and with many matches.
+        let blob = crate::blobs::hash(b"body");
+        s.set_blobs(inbox, &[(2, blob.clone())]).unwrap();
+        let key = crate::blobs::short_key(&blob).unwrap();
+        let many: Vec<u64> = (0..3000).chain([key]).collect();
+        assert_eq!(search(Some(inbox), "minutes", &[key, 1]), [newest.id]);
+        assert_eq!(search(None, "minutes", &many), [newest.id]);
+        assert_eq!(search(None, "quart", &[key]), ids);
+        assert!(search(Some(inbox + 1), "minutes", &[key]).is_empty());
 
         assert_eq!(s.remove_uids(inbox, &[1]).unwrap(), 1);
-        assert_eq!(s.search(None, "quarterly", 10).unwrap().len(), 0);
+        assert!(search(None, "quarterly", &[]).is_empty());
     }
 
     #[test]

@@ -30,6 +30,22 @@ fn counts_as_unread(role: Option<FolderRole>) -> bool {
     }
 }
 
+/// Leave out folders excluded from sync. One with other folders below it stays
+/// as a plain heading, so those keep their place.
+pub fn hide_excluded(folders: Vec<Folder>, excluded: impl Fn(&Folder) -> bool) -> Vec<Folder> {
+    let (hidden, mut shown): (Vec<Folder>, Vec<Folder>) = folders.into_iter().partition(excluded);
+    let headings: Vec<Folder> = hidden
+        .into_iter()
+        .filter(|h| {
+            let prefix = format!("{}{}", h.name, h.delimiter.as_deref().unwrap_or("/"));
+            shown.iter().any(|f| f.name.starts_with(&prefix))
+        })
+        .map(|h| Folder { selectable: false, unread: 0, total: 0, ..h })
+        .collect();
+    shown.extend(headings);
+    shown
+}
+
 /// Append one account's subtree (pre-order) to `out`. `sent` is the
 /// configured Sent folder (server name), shown with the `sent` role.
 pub fn append_account(out: &mut Vec<FolderNode>, account: &str, name: &str, folders: &[Folder], sent: Option<&str>) {
@@ -152,6 +168,19 @@ mod tests {
         assert_eq!(out[0].unread, 1 + 3 + 4 + 6);
         // The configured Sent folder ranks and shows as Sent.
         assert_eq!(out[2].role, "sent");
+    }
+
+    #[test]
+    fn excluded_folders_are_hidden() {
+        let folders = vec![f(1, "INBOX", None), f(2, "Lists", None), f(4, "Lists/rust", None), f(8, "Spam", None)];
+        let shown = hide_excluded(folders, |f| ["Lists", "Spam"].contains(&f.name.as_str()));
+        let mut out = Vec::new();
+        append_account(&mut out, "acc", "Account", &shown, None);
+        let rows: Vec<_> = out.iter().map(|n| (n.name.as_str(), n.depth, n.selectable, n.unread)).collect();
+        assert_eq!(
+            rows,
+            vec![("Account", 0, false, 5), ("INBOX", 1, true, 1), ("Lists", 1, false, 0), ("rust", 2, true, 4)]
+        );
     }
 
     #[test]

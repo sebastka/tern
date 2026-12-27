@@ -213,7 +213,7 @@ impl Env {
     async fn sync(&self, backend: &mut dyn MailBackend) -> Result<ops::ReplayReport> {
         let ev = self.events.clone();
         let sink = move |e: SyncEvent| ev.lock().unwrap().push(e);
-        let ctx = SyncContext { store: &self.store, blobs: &self.blobs, events: &sink, exclude: &[] };
+        let ctx = SyncContext { store: &self.store, blobs: &self.blobs, events: &sink, exclude: &|_| false };
         ctx.sync_account(backend).await
     }
 

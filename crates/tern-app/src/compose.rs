@@ -48,6 +48,38 @@ pub fn new_body(format: BodyFormat, sig: Option<&Signature>) -> String {
     assemble(format, sig, None)
 }
 
+/// Set what a `mailto:` link (RFC 6068) asks for. Only recipients, subject and
+/// text: a link on a web page must not be able to attach files, for example.
+/// The text goes above the signature already in the draft.
+pub fn apply_mailto(d: &mut Draft, url: &str) {
+    let Some(rest) = url.get(..7).filter(|s| s.eq_ignore_ascii_case("mailto:")).map(|_| &url[7..]) else { return };
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let fields = query.split('&').filter_map(|f| f.split_once('='));
+    let line = |s: &str| crate::render::percent_decode(s).replace(char::is_control, " ").trim().to_owned();
+    fn add(field: &mut String, more: String) {
+        if !field.is_empty() && !more.is_empty() {
+            field.push_str(", ");
+        }
+        field.push_str(&more);
+    }
+    let mut text = String::new();
+    add(&mut d.to, line(path));
+    for (name, value) in fields {
+        match name.to_ascii_lowercase().as_str() {
+            "to" => add(&mut d.to, line(value)),
+            "cc" => add(&mut d.cc, line(value)),
+            "bcc" => add(&mut d.bcc, line(value)),
+            "subject" => d.subject = line(value),
+            "body" => text = crate::render::percent_decode(value).replace("\r\n", "\n").replace('\0', ""),
+            _ => {}
+        }
+    }
+    if !text.is_empty() {
+        d.body = format!("{}{}", format::convert(&text, BodyFormat::Plain, d.format), d.body);
+    }
+}
+
 /// `lead` (space to write) + signature + `tail` (quote or forwarded
 /// message, given as plain text and converted to the editor's format).
 fn assemble(format: BodyFormat, sig: Option<&Signature>, tail: Option<&str>) -> String {
@@ -390,5 +422,25 @@ mod tests {
         let s = String::from_utf8(b.raw).unwrap();
         assert!(s.contains("Message-ID: <") && s.contains("@x.org>"));
         assert!(!s.contains("secret"));
+    }
+
+    #[test]
+    fn mailto_links() {
+        let draft = |url: &str| {
+            let mut d = Draft { body: "\n\n-- \nMe\n".into(), ..Default::default() };
+            apply_mailto(&mut d, url);
+            d
+        };
+        let d = draft(
+            "MAILTO:a+b@example.org,c@example.org?to=d@example.org&Subject=50%25%20off%0D%0ABcc:%20x&cc=e@example.org\
+             &body=Hi,%0D%0Ayou+me%3D2&attach=/etc/passwd#top",
+        );
+        assert_eq!(d.to, "a+b@example.org,c@example.org, d@example.org");
+        assert_eq!(d.cc, "e@example.org");
+        assert_eq!(d.subject, "50% off  Bcc: x");
+        assert_eq!(d.body, "Hi,\nyou+me=2\n\n-- \nMe\n");
+        assert!(d.bcc.is_empty() && d.attachments.is_empty());
+        assert_eq!(draft("mailto:?subject=x").to, "");
+        assert_eq!(draft("https://example.org/?to=x"), draft(""));
     }
 }

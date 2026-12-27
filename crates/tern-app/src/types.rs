@@ -131,6 +131,11 @@ pub struct MessageRow {
     pub has_attachments: bool,
     pub encrypted: bool,
     pub size: u32,
+    /// In the Drafts folder.
+    pub draft: bool,
+    /// The folder's name, `/` between levels, when the list covers all
+    /// folders; else empty.
+    pub folder: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -392,6 +397,12 @@ pub enum Event {
     },
     /// Another `tern` process asked this one to show itself.
     RaiseWindow {
+        activation_token: String,
+    },
+    /// Another `tern` process passed on a `mailto:` link: write to it (see
+    /// `App::mailto_draft`).
+    ComposeMailto {
+        url: String,
         activation_token: String,
     },
     /// A sender picture was found (PNG/JPEG/GIF); show it if `email` is the

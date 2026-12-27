@@ -104,8 +104,8 @@ encrypt_when_possible = true
 
 [sync]                              # optional
 poll_interval_secs = 300            # folders without IDLE; at least 30
-idle_folders = ["Lists/work"]       # IDLE on these as well as INBOX
-exclude_folders = ["Spam"]          # never synced
+idle_folders = ["Lists/work"]       # IDLE on these as well as INBOX; folder patterns (see below)
+exclude_folders = ["Spam"]          # neither synced nor shown; folder patterns
 
 [compose]                           # optional, overrides profile.toml / tern.toml
 format = "markdown"                 # plain | markdown | html
@@ -223,7 +223,7 @@ folders = ["INBOX"]                 # folders that notify; patterns, e.g. ["INBO
 exclude_folders = []                # folders that never notify (same patterns); they win over `folders`
 ```
 
-`folders` and `exclude_folders` take folder patterns. Write `/` between
+`folders` and `exclude_folders`, here and in `[sync]`, and `idle_folders` take folder patterns. Write `/` between
 levels whatever the server uses (Tern converts it to the server's separator,
 e.g. `.`):
 
@@ -238,6 +238,8 @@ e.g. `.`):
 `*` only works on its own or as a final `/*`. Patterns like `"Lists*"`,
 `"*/rust"` or `"Lists/*/old"` are reported as configuration errors. Except
 for `INBOX`, names are case-sensitive, as on the server.
+
+Tern watches at most 10 folders per account with IDLE, INBOX included, because each takes a connection and servers limit those. If `idle_folders` matches more, the rest are polled. Mail downloaded before its folder was excluded stays on disk. An excluded folder with other folders below it still shows as a heading; use `"Lists/*"` to hide those too.
 
 To be notified everywhere except in a few folders (opt-out):
 
@@ -301,6 +303,16 @@ Signatures are inserted below your text (above the quote in replies),
 converted to the editor's mode. Changing the From account of an untouched
 new message switches to that account's signature and mode.
 
+## Searching
+
+The search field finds messages by subject, sender, recipients and text. Every word must occur, in any of these; the beginning of a word is enough, and case and accents don't matter. **All Folders** searches the whole account instead of the open folder, and shows each message's folder in front of its subject.
+
+The text of encrypted messages can't be searched. The index is built in the background after messages are downloaded; it can be deleted at any time and is built again.
+
+## Links to email addresses
+
+Tern can open the `mailto:` links you click in a browser or another application. Choose it as the default mail client in the desktop's settings, or run `xdg-mime default fr.karlsen.Tern.desktop x-scheme-handler/mailto`.
+
 ## Drafts
 
 While you write, Tern keeps a copy on disk every few seconds. If Tern or the computer crashes, the message opens again at the next start. Closing the composer asks whether to save the message; Ctrl+S saves it at any time. Saved drafts go to the account's Drafts folder, with their attachments and Bcc, so you can continue in another mail client. To continue in Tern, press Enter or double-click in the Drafts folder. Sending a draft removes it from there.
@@ -314,6 +326,7 @@ Drafts that will be encrypted are never stored in clear. If Encrypt is on, the a
 | Mail, index, outbox, autosaved drafts | `~/.local/share/tern/profiles/<profile>/<account>/` |
 | Logs, window layout, last profile | `~/.local/state/tern/` |
 | Sender avatars (`[avatars]`) | `~/.cache/tern/profiles/<profile>/avatars/` |
+| Search index | `~/.cache/tern/profiles/<profile>/search/<account>/` |
 | Lock files | `$XDG_RUNTIME_DIR/tern/` |
 
 Set `TERN_LOG=debug` for verbose logs, and `TERN_LOG_STDERR=1` to also log to
@@ -331,15 +344,18 @@ the terminal.
 | Enter / Ctrl+E | Continue writing the selected draft (in a Drafts folder) |
 | Ctrl+Shift+P | Markdown preview (in the composer) |
 | Ctrl+B / Ctrl+I / Ctrl+U / Ctrl+K | Bold / italic / underline / link (HTML mode) |
-| Delete | Move to Trash (deletes for good inside Trash) |
+| Space / Shift+Space | Scroll the message down / up; at its end, Space opens the next unread message |
+| N / P | Next / previous unread message in the list |
+| Delete | Move to Trash (deletes for good inside Trash); in the composer's attachment list, remove the attachment |
 | A | Archive (needs `archive` in the config) |
 | M / Shift+M | Mark read / unread |
 | S | Toggle flag |
 | T | Threaded / flat list |
 | Ctrl+U | View the message source (Ctrl+S in it: save as `.eml`) |
 | Ctrl+F | Search |
+| Ctrl+Q | Quit |
 
-The single-letter keys work while the message list has focus. Messages can
+Delete and the single-letter keys work while the message list has focus; Space, N and P also in the message. Messages can
 be dragged onto folders of the same account. Clicking an attachment opens it
 with its default application; the arrow next to it offers *Save As*.
 
