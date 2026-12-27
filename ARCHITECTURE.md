@@ -266,7 +266,8 @@ Mail store layout:
    ├─ blobs/
    │  └─ 3f/
    │     └─ 3fa9…c21.eml.zst    # raw RFC 5322 bytes, zstd-compressed
-   └─ outbox/                   # queued outgoing messages (raw .eml)
+   ├─ outbox/                   # queued outgoing messages (raw .eml)
+   └─ drafts/                   # autosaved messages of open composers
 ```
 
 ## 8. Message storage format
@@ -338,6 +339,7 @@ server.
   stored in SQLite and replayed when the account is online again. Conflicts are
   resolved with server-wins for flags and local-wins for moves the user
   explicitly made.
+- **Drafts** are autosaved locally while a composer is open. Saving one appends it to the Drafts folder through the same queue and removes the version it replaces.
 - **Outbox:** outgoing mail goes to `outbox/` first and is sent through SMTP
   when online. After a successful send it is appended to the Sent folder,
   unless the server already saves sent mail there (configurable).

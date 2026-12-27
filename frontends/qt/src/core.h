@@ -68,6 +68,8 @@ Q_SIGNALS:
     void progress(const QString &account, const QString &folder, quint32 done, quint32 total);
     void configChanged(const QStringList &issues);
     void draftQueued(quint64 request, const QString &error);
+    // `message` is the saved draft (invalid on error).
+    void draftSaved(quint64 request, const QString &error, const tern::Key &message);
     void sendResult(bool ok, const QString &text);
     void error(const QString &text);
     void raiseWindow(const QString &activationToken);

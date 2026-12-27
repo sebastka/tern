@@ -213,6 +213,8 @@ mod ffi {
 
     #[derive(Clone)]
     struct Draft {
+        /// Given by the core; pass it back unchanged.
+        id: String,
         account: String,
         to: String,
         cc: String,
@@ -222,6 +224,7 @@ mod ffi {
         format: BodyFormat,
         in_reply_to: String,
         references: String,
+        /// File paths, or `tern-attachment:<hash>/<file name>`.
         attachments: Vec<String>,
         sign: bool,
         encrypt: bool,
@@ -231,6 +234,12 @@ mod ffi {
         reply_to_message: MessageKey,
         /// `account` empty: not a forward.
         forward_message: MessageKey,
+        /// The forwarded message is among `attachments` already.
+        forward_attached: bool,
+        /// The saved draft this replaces; `account` empty: never saved.
+        draft_message: MessageKey,
+        /// Restored after a crash: not saved anywhere else.
+        recovered: bool,
     }
 
     /// See `tern_app::RecipientKeys`.
@@ -296,6 +305,10 @@ mod ffi {
         fn new_draft(self: &App, account: &str) -> Draft;
         fn recipient_keys(self: &App, to: &str, cc: &str, bcc: &str) -> RecipientKeys;
         fn send(self: &App, draft: Draft) -> u64;
+        fn autosave_draft(self: &App, draft: Draft);
+        fn save_draft(self: &App, draft: Draft) -> u64;
+        fn close_draft(self: &App, id: &str);
+        fn edit_draft(self: &App, key: &MessageKey);
         fn convert_body(self: &App, body: &str, from: BodyFormat, to: BodyFormat) -> String;
         fn markdown_preview(self: &App, markdown: &str) -> String;
     }
@@ -313,6 +326,7 @@ mod ffi {
         fn progress(self: &EventSink, account: String, folder: String, done: u32, total: u32);
         fn config_changed(self: &EventSink, issues: Vec<String>);
         fn draft_queued(self: &EventSink, request: u64, error: String);
+        fn draft_saved(self: &EventSink, request: u64, error: String, message: MessageKey);
         fn send_result(self: &EventSink, ok: bool, text: String);
         fn error(self: &EventSink, text: String);
         fn raise_window(self: &EventSink, activation_token: String);
@@ -382,6 +396,7 @@ fn format_in(f: BodyFormat) -> app::BodyFormat {
 
 fn draft_out(d: app::Draft) -> Draft {
     Draft {
+        id: d.id,
         account: d.account,
         to: d.to,
         cc: d.cc,
@@ -397,6 +412,9 @@ fn draft_out(d: app::Draft) -> Draft {
         encryption_required: d.encryption_required,
         reply_to_message: opt_key_out(d.reply_to_message),
         forward_message: opt_key_out(d.forward_message),
+        forward_attached: d.forward_attached,
+        draft_message: opt_key_out(d.draft_message),
+        recovered: d.recovered,
     }
 }
 
@@ -404,6 +422,10 @@ fn draft_in(d: Draft) -> app::Draft {
     app::Draft {
         reply_to_message: opt_key_in(&d.reply_to_message),
         forward_message: opt_key_in(&d.forward_message),
+        forward_attached: d.forward_attached,
+        draft_message: opt_key_in(&d.draft_message),
+        recovered: d.recovered,
+        id: d.id,
         account: d.account,
         to: d.to,
         cc: d.cc,
@@ -486,6 +508,7 @@ fn deliver(sink: &EventSink, e: app::Event) {
         app::Event::Progress { account, folder, done, total } => sink.progress(account, folder, done, total),
         app::Event::ConfigChanged { issues } => sink.config_changed(issues),
         app::Event::DraftQueued { request, error } => sink.draft_queued(request, error),
+        app::Event::DraftSaved { request, error, message } => sink.draft_saved(request, error, opt_key_out(message)),
         app::Event::SendResult { ok, text } => sink.send_result(ok, text),
         app::Event::Error { text } => sink.error(text),
         app::Event::RaiseWindow { activation_token } => sink.raise_window(activation_token),
@@ -761,6 +784,22 @@ impl App {
 
     fn send(&self, draft: Draft) -> u64 {
         self.0.send(draft_in(draft))
+    }
+
+    fn autosave_draft(&self, draft: Draft) {
+        self.0.autosave_draft(draft_in(draft));
+    }
+
+    fn save_draft(&self, draft: Draft) -> u64 {
+        self.0.save_draft(draft_in(draft))
+    }
+
+    fn close_draft(&self, id: &str) {
+        self.0.close_draft(id);
+    }
+
+    fn edit_draft(&self, key: &MessageKey) {
+        self.0.edit_draft(key_in(key));
     }
 
     fn convert_body(&self, body: &str, from: BodyFormat, to: BodyFormat) -> String {

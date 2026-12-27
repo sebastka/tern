@@ -30,6 +30,10 @@ pub struct OutboxMeta {
     /// Local id of the message this forwards; marked $Forwarded once sent.
     #[serde(default)]
     pub forwarded_message: Option<i64>,
+    /// Composer settings, to open the message as a draft again when the
+    /// server rejects it. Empty: it can't be (encrypted, but not to the sender).
+    #[serde(default)]
+    pub draft_state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +47,8 @@ pub struct Outbox {
     dir: PathBuf,
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// Write a file durably: all of the new content or the old file, never a mix.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut f = fs::File::create(&tmp)?;
@@ -136,6 +141,7 @@ mod tests {
             save_to_sent: true,
             reply_to_message: None,
             forwarded_message: None,
+            draft_state: String::new(),
         };
         let id = o.enqueue(b"raw", &meta).unwrap();
         let mut items = o.list().unwrap();

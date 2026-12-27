@@ -19,6 +19,17 @@ fn role_rank(role: Option<FolderRole>) -> u8 {
     }
 }
 
+/// Does the folder's unread mail count for the account's badge? Not mail
+/// that isn't waiting to be read (own and unwanted mail), nor views that show
+/// messages of other folders again (Gmail's "All Mail" and "Starred").
+fn counts_as_unread(role: Option<FolderRole>) -> bool {
+    use FolderRole::*;
+    match role {
+        None | Some(Inbox | Archive) => true,
+        Some(Drafts | Sent | Trash | Junk | All | Flagged) => false,
+    }
+}
+
 /// Append one account's subtree (pre-order) to `out`. `sent` is the
 /// configured Sent folder (server name), shown with the `sent` role.
 pub fn append_account(out: &mut Vec<FolderNode>, account: &str, name: &str, folders: &[Folder], sent: Option<&str>) {
@@ -43,7 +54,7 @@ pub fn append_account(out: &mut Vec<FolderNode>, account: &str, name: &str, fold
         path: String::new(),
         role: String::new(),
         selectable: false,
-        unread: folders.iter().filter(|f| f.role == Some(FolderRole::Inbox)).map(|f| f.unread).sum(),
+        unread: folders.iter().filter(|f| counts_as_unread(f.role)).map(|f| f.unread).sum(),
         total: 0,
     });
 
@@ -137,8 +148,28 @@ mod tests {
                 ("child", 1, 0),
             ]
         );
-        assert_eq!(out[0].unread, 3);
+        // Everything but Trash (2) and the configured Sent folder (5).
+        assert_eq!(out[0].unread, 1 + 3 + 4 + 6);
         // The configured Sent folder ranks and shows as Sent.
         assert_eq!(out[2].role, "sent");
+    }
+
+    #[test]
+    fn account_unread_skips_own_and_unwanted_mail() {
+        use FolderRole::*;
+        let folders = vec![
+            f(1, "INBOX", Some(Inbox)),
+            f(10, "Lists/rust", None),
+            f(100, "Archive", Some(Archive)),
+            f(1000, "Spam", Some(Junk)),
+            f(1001, "Trash", Some(Trash)),
+            f(1002, "Drafts", Some(Drafts)),
+            f(1003, "Sent", Some(Sent)),
+            f(1004, "[Gmail]/All Mail", Some(All)),
+            f(1005, "[Gmail]/Starred", Some(Flagged)),
+        ];
+        let mut out = Vec::new();
+        append_account(&mut out, "acc", "Account", &folders, None);
+        assert_eq!(out[0].unread, 111);
     }
 }

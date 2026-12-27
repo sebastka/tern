@@ -18,6 +18,8 @@ pub struct Dirty {
     pub bodies: Vec<MessageKey>,
     /// (account, folder) → messages that arrived (for notifications).
     pub new_mail: BTreeMap<(String, i64), Vec<i64>>,
+    /// (account, autosave id): drafts to open in a composer again.
+    pub refused_drafts: Vec<(String, String)>,
 }
 
 pub struct Hub {
@@ -74,6 +76,11 @@ impl Hub {
     /// Messages arrived in a folder (see `SyncEvent::NewMessages`).
     pub fn new_mail(&self, account: &str, folder: i64, ids: Vec<i64>) {
         self.with(|d| d.new_mail.entry((account.to_owned(), folder)).or_default().extend(ids));
+    }
+
+    /// The server refused to store a draft; it is an autosave file again.
+    pub fn draft_refused(&self, account: &str, id: String) {
+        self.with(|d| d.refused_drafts.push((account.to_owned(), id)));
     }
 
     pub fn account_status(&self, account: &str, state: AccountState, text: String) {

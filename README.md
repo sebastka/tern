@@ -301,11 +301,17 @@ Signatures are inserted below your text (above the quote in replies),
 converted to the editor's mode. Changing the From account of an untouched
 new message switches to that account's signature and mode.
 
+## Drafts
+
+While you write, Tern keeps a copy on disk every few seconds. If Tern or the computer crashes, the message opens again at the next start. Closing the composer asks whether to save the message; Ctrl+S saves it at any time. Saved drafts go to the account's Drafts folder, with their attachments and Bcc, so you can continue in another mail client. To continue in Tern, press Enter or double-click in the Drafts folder. Sending a draft removes it from there.
+
+Drafts that will be encrypted are never stored in clear. If Encrypt is on, the account has `encrypt_when_possible`, or the message quotes encrypted mail, both copies are encrypted to your own key (`[pgp] key`). As in sent mail, the subject and the recipients stay readable. Without a key, such a message can't be saved as a draft.
+
 ## Where data goes
 
 | What | Where |
 |---|---|
-| Mail, index, outbox | `~/.local/share/tern/profiles/<profile>/<account>/` |
+| Mail, index, outbox, autosaved drafts | `~/.local/share/tern/profiles/<profile>/<account>/` |
 | Logs, window layout, last profile | `~/.local/state/tern/` |
 | Sender avatars (`[avatars]`) | `~/.cache/tern/profiles/<profile>/avatars/` |
 | Lock files | `$XDG_RUNTIME_DIR/tern/` |
@@ -321,6 +327,8 @@ the terminal.
 | Ctrl+N | New message |
 | Ctrl+R / Ctrl+Shift+R / Ctrl+L | Reply / Reply all / Forward |
 | Ctrl+Return | Send (in the composer) |
+| Ctrl+S | Save to the Drafts folder (in the composer) |
+| Enter / Ctrl+E | Continue writing the selected draft (in a Drafts folder) |
 | Ctrl+Shift+P | Markdown preview (in the composer) |
 | Ctrl+B / Ctrl+I / Ctrl+U / Ctrl+K | Bold / italic / underline / link (HTML mode) |
 | Delete | Move to Trash (deletes for good inside Trash) |

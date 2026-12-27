@@ -1,6 +1,7 @@
 #include "composewindow.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -53,7 +54,34 @@ ffi::BodyFormat formatAt(int index)
     }
 }
 
+// Attachments that aren't files but come from the saved draft.
+const QLatin1String heldAttachment("tern-attachment:");
+
+// Composers are hidden while they send or save.
+bool anyWindowLeft()
+{
+    for (const QWidget *w : QApplication::topLevelWidgets()) {
+        const auto *c = qobject_cast<const ComposeWindow *>(w);
+        if (w->isVisible() || (c && c->busy()))
+            return true;
+    }
+    return false;
+}
+
+void quitIfNoWindow()
+{
+    if (!anyWindowLeft())
+        QCoreApplication::quit();
+}
+
 } // namespace
+
+void quitWithLastWindow()
+{
+    QApplication::setQuitOnLastWindowClosed(false);
+    // Queued: the window that was closed may still count as visible.
+    QObject::connect(qApp, &QGuiApplication::lastWindowClosed, qApp, &quitIfNoWindow, Qt::QueuedConnection);
+}
 
 ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget(parent, Qt::Window), m_draft(draft)
 {
@@ -67,6 +95,10 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
                                        &ComposeWindow::send);
     send->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return));
     send->setToolTip(tr("Send (Ctrl+Return)"));
+    QAction *save = toolbar->addAction(QIcon::fromTheme(QStringLiteral("document-save")), tr("Save Draft"), this,
+                                       [this] { saveDraft(false); });
+    save->setShortcut(QKeySequence::Save);
+    save->setToolTip(tr("Save to the Drafts folder (Ctrl+S)"));
     toolbar->addAction(QIcon::fromTheme(QStringLiteral("mail-attachment")), tr("Attach…"), this,
                        &ComposeWindow::addAttachments);
     toolbar->addSeparator();
@@ -80,6 +112,13 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     m_encrypt = new QCheckBox(tr("Encrypt"), toolbar);
     toolbar->addWidget(m_sign);
     toolbar->addWidget(m_encrypt);
+    auto *spacer = new QWidget(toolbar);
+    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    toolbar->addWidget(spacer);
+    m_saveState = new QLabel(toolbar);
+    m_saveState->setForegroundRole(QPalette::PlaceholderText);
+    m_saveState->setContentsMargins(0, 0, 8, 0);
+    toolbar->addWidget(m_saveState);
 
     // Rich-text formatting (HTML mode only).
     m_richBar = new QToolBar(this);
@@ -188,12 +227,13 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     m_attachments->setFlow(QListView::LeftToRight);
     m_attachments->setToolTip(tr("Press Delete to remove an attachment"));
     for (const auto &path : draft.attachments)
-        m_attachments->addItem(qs(path));
+        addAttachment(qs(path));
     m_attachments->setVisible(m_attachments->count() > 0);
     auto *removeAttachment = new QShortcut(QKeySequence::Delete, m_attachments, nullptr, nullptr, Qt::WidgetShortcut);
     connect(removeAttachment, &QShortcut::activated, this, [this] {
         delete m_attachments->currentItem();
         m_attachments->setVisible(m_attachments->count() > 0);
+        touched();
     });
 
     auto *layout = new QVBoxLayout(this);
@@ -233,7 +273,13 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     connect(m_encrypt, &QCheckBox::clicked, this, [this] {
         m_encryptTouched = true;
         checkRecipientKeys();
+        touched();
     });
+    connect(m_sign, &QCheckBox::clicked, this, &ComposeWindow::touched);
+    // A draft saved with Encrypt on: never turned off without the user, not
+    // even when a key is missing now.
+    if (draft.encrypt && (draftMessage().valid() || draft.recovered))
+        m_encryptTouched = true;
     checkRecipientKeys();
 
     const QString subject = m_subject->text();
@@ -241,18 +287,53 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     connect(m_subject, &QLineEdit::textChanged, this,
             [this](const QString &t) { setWindowTitle(t.isEmpty() ? tr("New Message") : t); });
 
+    // Autosave: a few seconds after the first change, so continuous typing
+    // is saved too.
+    m_autosave = new QTimer(this);
+    m_autosave->setSingleShot(true);
+    m_autosave->setInterval(3000);
+    connect(m_autosave, &QTimer::timeout, this, [this] {
+        if (m_pending == 0 && modified())
+            core().autosave_draft(currentDraft());
+    });
+    setUnmodified();
+    if (draft.recovered) {
+        // Exists only as an autosave: ask before closing.
+        m_savedFields.clear();
+        m_saveState->setText(tr("Restored"));
+        m_saveState->setToolTip(tr("This message was not saved or sent when Tern last closed, "
+                                   "or the server refused to store it."));
+        touched();
+    }
+    for (QLineEdit *e : {m_to, m_cc, m_bcc, m_subject})
+        connect(e, &QLineEdit::textChanged, this, &ComposeWindow::touched);
+    connect(m_text, &QPlainTextEdit::textChanged, this, &ComposeWindow::touched);
+    connect(m_rich, &QTextEdit::textChanged, this, &ComposeWindow::touched);
+
+    connect(bridge(), &EventBridge::draftSaved, this, [this](quint64 request, const QString &error, const Key &message) {
+        if (request != m_pending)
+            return;
+        m_pending = 0;
+        draftSaved(error, message);
+    });
     connect(bridge(), &EventBridge::draftQueued, this, [this](quint64 request, const QString &error) {
         if (request != m_pending)
             return;
         m_pending = 0;
         if (error.isEmpty()) {
-            m_sent = true;
-            close();
+            finish();
+            // The message is in the outbox: let it go out before quitting (if
+            // it can't, it is sent at the next start).
+            if (!anyWindowLeft()) {
+                connect(bridge(), &EventBridge::sendResult, qApp, &quitIfNoWindow, Qt::QueuedConnection);
+                QTimer::singleShot(30000, qApp, &quitIfNoWindow);
+            }
             return;
         }
         show();
         raise();
         activateWindow();
+        touched();
         QMessageBox::warning(this, tr("Message Not Sent"), error);
     });
 
@@ -302,12 +383,15 @@ void ComposeWindow::formatSelected(int index)
         m_formatBox->setCurrentIndex(formatIndex(m_format));
         return;
     }
-    const bool wasModified = modified();
+    const bool wasModified = bodyModified();
+    const bool wasSaved = !modified();
     const QString converted = qs(core().convert_body(rs(body()), m_format, to));
     setBody(converted, to);
     // A pure mode switch isn't an edit.
     if (!wasModified)
         m_initialBody = body();
+    if (wasSaved)
+        setUnmodified();
     (to == ffi::BodyFormat::Html ? static_cast<QWidget *>(m_rich) : m_text)->setFocus();
 }
 
@@ -411,7 +495,11 @@ void ComposeWindow::accountChanged()
     }
     // An untouched new message follows the account: its signature, editor
     // mode and PGP defaults. Edited text is never replaced.
-    if (!modified()) {
+    bool untouched = false;
+    if (!bodyModified() && !draftMessage().valid() && !m_draft.recovered) {
+        const QStringList now = fields();
+        // All but the account, which just changed.
+        untouched = now.mid(1) == m_savedFields.mid(1);
         const ffi::Draft fresh = core().new_draft(rs(id));
         setBody(qs(fresh.body), fresh.format);
         m_initialBody = body();
@@ -421,6 +509,10 @@ void ComposeWindow::accountChanged()
     }
     // The new account may want encryption differently.
     checkRecipientKeys();
+    if (untouched)
+        setUnmodified();
+    else
+        touched();
 }
 
 void ComposeWindow::checkRecipientKeys()
@@ -461,26 +553,55 @@ void ComposeWindow::addAttachments()
     const QStringList files = QFileDialog::getOpenFileNames(
         this, tr("Attach Files"), QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
     for (const QString &f : files)
-        m_attachments->addItem(f);
+        addAttachment(f);
     m_attachments->setVisible(m_attachments->count() > 0);
+    if (!files.isEmpty())
+        touched();
+}
+
+void ComposeWindow::addAttachment(const QString &path)
+{
+    // The item's data is what the core gets; held attachments show their name.
+    const QString shown = path.startsWith(heldAttachment) ? path.mid(path.indexOf(u'/') + 1) : path;
+    auto *item = new QListWidgetItem(shown, m_attachments);
+    item->setData(Qt::UserRole, path);
+}
+
+// ----------------------------------------------------------------- drafts
+
+QStringList ComposeWindow::fields() const
+{
+    QStringList f{m_from->currentData().toString(),
+                  m_to->text(),
+                  m_cc->text(),
+                  m_bcc->text(),
+                  m_subject->text(),
+                  m_sign->isChecked() ? QStringLiteral("sign") : QString(),
+                  m_encrypt->isChecked() ? QStringLiteral("encrypt") : QString()};
+    for (int i = 0; i < m_attachments->count(); ++i)
+        f << m_attachments->item(i)->data(Qt::UserRole).toString();
+    return f;
 }
 
 bool ComposeWindow::modified() const
 {
-    return !m_sent && body() != m_initialBody;
+    return !m_done && (fields() != m_savedFields || body() != m_savedBody);
 }
 
-void ComposeWindow::send()
+void ComposeWindow::setUnmodified()
 {
-    if (m_to->text().trimmed().isEmpty() && m_cc->text().trimmed().isEmpty() && m_bcc->text().trimmed().isEmpty()) {
-        QMessageBox::warning(this, tr("Send"), tr("Please enter at least one recipient."));
-        m_to->setFocus();
-        return;
-    }
-    if (m_subject->text().trimmed().isEmpty()
-        && QMessageBox::question(this, tr("Send"), tr("Send this message without a subject?")) != QMessageBox::Yes)
-        return;
+    m_savedFields = fields();
+    m_savedBody = body();
+}
 
+void ComposeWindow::touched()
+{
+    if (m_autosave && !m_autosave->isActive() && !m_done)
+        m_autosave->start();
+}
+
+ffi::Draft ComposeWindow::currentDraft() const
+{
     ffi::Draft d = m_draft;
     d.account = rs(m_from->currentData().toString());
     d.to = rs(m_to->text());
@@ -493,22 +614,103 @@ void ComposeWindow::send()
     d.encrypt = m_encrypt->isChecked();
     d.attachments.clear();
     for (int i = 0; i < m_attachments->count(); ++i)
-        d.attachments.push_back(rs(m_attachments->item(i)->text()));
+        d.attachments.push_back(rs(m_attachments->item(i)->data(Qt::UserRole).toString()));
+    return d;
+}
+
+void ComposeWindow::finish()
+{
+    m_done = true;
+    close();
+}
+
+void ComposeWindow::saveDraft(bool thenClose)
+{
+    if (m_pending != 0)
+        return;
+    m_closeWhenSaved = thenClose;
+    m_savingFields = fields();
+    m_savingBody = body();
+    m_pending = core().save_draft(currentDraft());
+    m_saveState->setText(tr("Saving…"));
+    m_saveState->setToolTip({});
+    // As when sending: come back if it fails.
+    if (thenClose)
+        hide();
+}
+
+void ComposeWindow::draftSaved(const QString &error, const Key &message)
+{
+    if (!error.isEmpty()) {
+        m_closeWhenSaved = false;
+        m_saveState->setText(tr("Not saved"));
+        show();
+        raise();
+        activateWindow();
+        touched();
+        QMessageBox::warning(this, tr("Draft Not Saved"), error);
+        return;
+    }
+    // The next save replaces this version.
+    m_draft.draft_message = message.toFfi();
+    m_draft.recovered = false;
+    m_savedFields = m_savingFields;
+    m_savedBody = m_savingBody;
+    m_saveState->setText(tr("Draft saved"));
+    // Typed while it was being saved?
+    const bool more = modified();
+    if (m_closeWhenSaved && more) {
+        saveDraft(true);
+    } else if (m_closeWhenSaved) {
+        finish();
+        quitIfNoWindow();
+    } else if (more) {
+        touched();
+    }
+}
+
+void ComposeWindow::send()
+{
+    if (m_pending != 0)
+        return;
+    if (m_to->text().trimmed().isEmpty() && m_cc->text().trimmed().isEmpty() && m_bcc->text().trimmed().isEmpty()) {
+        QMessageBox::warning(this, tr("Send"), tr("Please enter at least one recipient."));
+        m_to->setFocus();
+        return;
+    }
+    if (m_subject->text().trimmed().isEmpty()
+        && QMessageBox::question(this, tr("Send"), tr("Send this message without a subject?")) != QMessageBox::Yes)
+        return;
+
     // Building (and gpg, which may ask for a passphrase) runs in the core.
     // Hide meanwhile; come back if the message can't be built.
-    m_pending = core().send(std::move(d));
+    m_pending = core().send(currentDraft());
     hide();
 }
 
 void ComposeWindow::closeEvent(QCloseEvent *event)
 {
-    if (m_pending == 0 && modified()
-        && QMessageBox::question(this, tr("Discard Message"), tr("Discard this message?"),
-                                 QMessageBox::Discard | QMessageBox::Cancel)
-               != QMessageBox::Discard) {
+    if (m_pending != 0) {
+        // Being sent or saved: closes itself once that worked.
         event->ignore();
+        m_closeWhenSaved = true;
         return;
     }
+    if (modified()) {
+        const auto answer = QMessageBox::question(
+            this, tr("Save Draft"),
+            draftMessage().valid() ? tr("Save the changes to this draft?") : tr("Save this message as a draft?"),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+        if (answer != QMessageBox::Discard) {
+            event->ignore();
+            if (answer == QMessageBox::Save)
+                saveDraft(true);
+            return;
+        }
+    }
+    m_done = true;
+    m_autosave->stop();
+    core().close_draft(m_draft.id);
     event->accept();
 }
 

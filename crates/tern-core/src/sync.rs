@@ -209,7 +209,8 @@ impl SyncContext<'_> {
     /// Full account sync: replay queued ops, refresh folders, index every
     /// folder, then download bodies.
     pub async fn sync_account(&self, backend: &mut dyn MailBackend) -> Result<crate::ops::ReplayReport> {
-        let report = crate::ops::replay(self.store, self.blobs, backend).await?;
+        let mut report = crate::ops::ReplayReport::default();
+        crate::ops::replay(self.store, self.blobs, backend, &mut report).await?;
         self.sync_folder_list(backend).await?;
         let folders = self.sync_order()?;
         for f in &folders {

@@ -10,6 +10,7 @@
 class QAction;
 class QCheckBox;
 class QComboBox;
+class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
@@ -22,22 +23,46 @@ class QToolBar;
 
 namespace tern {
 
+// Quit with the last window, but not while a hidden composer is still sending
+// or saving. Replaces Qt's own rule, which only looks at visible windows.
+void quitWithLastWindow();
+
 class ComposeWindow : public QWidget {
     Q_OBJECT
 public:
     explicit ComposeWindow(const ffi::Draft &draft, QWidget *parent = nullptr);
+
+    // The saved draft being edited, if any.
+    Key draftMessage() const { return Key::from(m_draft.draft_message); }
+
+    // Waiting for the core to build the message (hidden meanwhile).
+    bool busy() const { return m_pending != 0; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
 
 private:
     void send();
+    // Save to the Drafts folder; `thenClose` once it worked.
+    void saveDraft(bool thenClose);
+    void draftSaved(const QString &error, const Key &message);
+    // The message as it is now.
+    ffi::Draft currentDraft() const;
+    // Something changed: autosave soon.
+    void touched();
+    // Sent or saved: close for good.
+    void finish();
+    void addAttachment(const QString &path);
     void addAttachments();
     void accountChanged();
     // Follow `encrypt_when_possible`: Encrypt on when every recipient has a
     // key, until the user toggles it. The tooltip names those without one.
     void checkRecipientKeys();
+    // The text differs from the template (signature, quote).
+    bool bodyModified() const { return body() != m_initialBody; }
+    // Anything differs from what was opened or last saved.
     bool modified() const;
+    void setUnmodified();
 
     // Editor modes.
     ffi::BodyFormat format() const { return m_format; }
@@ -80,7 +105,17 @@ private:
     bool m_encryptTouched = false;  // the user toggled Encrypt: leave it alone
     bool m_encryptWhenPossible = false;
     QString m_initialBody;
-    bool m_sent = false;
+    // For modified(): the fields and body as opened or last saved.
+    QStringList m_savedFields;
+    QString m_savedBody;
+    // Same, at the moment a save was requested (typing may go on meanwhile).
+    QStringList m_savingFields;
+    QString m_savingBody;
+    QStringList fields() const;
+    QTimer *m_autosave = nullptr;
+    QLabel *m_saveState = nullptr;
+    bool m_done = false;          // sent, saved or discarded: just close
+    bool m_closeWhenSaved = false;
     quint64 m_pending = 0; // request id while the core builds the message
 };
 

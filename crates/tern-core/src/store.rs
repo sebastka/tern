@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -118,6 +119,9 @@ pub struct SortInput {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Highest op id given out. SQLite reuses the id of a deleted last row,
+    /// but a replay may still be working on that op.
+    last_op: AtomicI64,
 }
 
 impl Store {
@@ -146,7 +150,7 @@ impl Store {
                 "store schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
             )));
         }
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), last_op: AtomicI64::new(0) })
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -490,6 +494,30 @@ impl Store {
         Ok(v)
     }
 
+    /// The files of these blobs are gone: messages the server still has are
+    /// marked as not downloaded, so they are fetched again. Returns how many.
+    pub fn forget_blobs(&self, hashes: &[String]) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut n = 0;
+        {
+            let mut st = tx.prepare("UPDATE messages SET blob = NULL WHERE blob = ?1 AND uid IS NOT NULL")?;
+            for h in hashes {
+                n += st.execute([h])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Any message with this Message-ID (without brackets), if there is one.
+    pub fn message_by_message_id(&self, message_id: &str) -> Result<Option<MessageId>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT id FROM messages WHERE message_id = ?1 ORDER BY id LIMIT 1", [message_id], |r| r.get(0))
+            .optional()?)
+    }
+
     // ------------------------------------------------- local (offline) changes
 
     /// Apply a flag change locally and mark the rows dirty.
@@ -581,11 +609,15 @@ impl Store {
 
     pub fn push_op(&self, op: &PendingOp) -> Result<i64> {
         let conn = self.conn();
+        let max: i64 = conn.query_row("SELECT coalesce(max(id), 0) FROM pending_ops", [], |r| r.get(0))?;
+        // `conn` is locked, so this is the only writer.
+        let id = max.max(self.last_op.load(Ordering::Relaxed)) + 1;
         conn.execute(
-            "INSERT INTO pending_ops (created, op) VALUES (strftime('%s','now'), ?1)",
-            [serde_json::to_string(op)?],
+            "INSERT INTO pending_ops (id, created, op) VALUES (?1, strftime('%s','now'), ?2)",
+            params![id, serde_json::to_string(op)?],
         )?;
-        Ok(conn.last_insert_rowid())
+        self.last_op.store(id, Ordering::Relaxed);
+        Ok(id)
     }
 
     /// Pending ops in insertion order.
@@ -595,6 +627,10 @@ impl Store {
         let rows: Vec<(i64, String)> =
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         rows.into_iter().map(|(id, json)| Ok((id, serde_json::from_str(&json)?))).collect()
+    }
+
+    pub fn has_op(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM pending_ops WHERE id = ?1)", [id], |r| r.get(0))?)
     }
 
     pub fn remove_op(&self, id: i64) -> Result<()> {
@@ -789,6 +825,16 @@ mod tests {
 
         assert_eq!(s.remove_uids(inbox, &[1]).unwrap(), 1);
         assert_eq!(s.search(None, "quarterly", 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn op_ids_are_not_reused() {
+        let s = Store::open_in_memory().unwrap();
+        let op = PendingOp::CreateFolder { name: "x".into() };
+        let first = s.push_op(&op).unwrap();
+        s.remove_op(first).unwrap();
+        assert!(s.push_op(&op).unwrap() > first);
+        assert!(!s.has_op(first).unwrap());
     }
 
     #[test]

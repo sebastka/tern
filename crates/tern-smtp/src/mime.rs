@@ -230,6 +230,26 @@ pub fn alternative_body_entity(text: &str, html: &str, attachments: &[Attachment
     with_attachments(multipart("alternative", &[text_entity(text), html]), attachments)
 }
 
+/// The content of a draft: `text` exactly as typed (no `format=flowed`, which
+/// drops trailing spaces), the HTML version if there is one, and attachments.
+pub fn draft_body_entity(text: &str, html: Option<&str>, attachments: &[Attachment]) -> Vec<u8> {
+    let part = |subtype: &str, content: &str| {
+        entity(
+            &[
+                format!("Content-Type: text/{subtype}; charset=utf-8"),
+                "Content-Transfer-Encoding: quoted-printable".into(),
+            ],
+            &quoted_printable(&content.replace("\r\n", "\n").replace('\n', CRLF)),
+        )
+    };
+    let text = part("plain", text);
+    let content = match html {
+        Some(html) => multipart("alternative", &[text, part("html", html)]),
+        None => text,
+    };
+    with_attachments(content, attachments)
+}
+
 fn with_attachments(content: Vec<u8>, attachments: &[Attachment]) -> Vec<u8> {
     if attachments.is_empty() {
         return content;
@@ -295,11 +315,14 @@ pub struct Headers {
     pub references: Vec<String>,
     /// RFC 2822 date string.
     pub date: String,
+    /// More fields, written as given (values must be encoded already). Only
+    /// for drafts: this is where their Bcc goes.
+    pub extra: Vec<(String, String)>,
 }
 
 /// A complete RFC 5322 message: top-level headers followed by the content
 /// entity (whose own Content-* headers become the message's). Bcc is never
-/// written.
+/// written, unless given in `extra`.
 pub fn message(h: &Headers, content: &[u8]) -> Vec<u8> {
     let mut lines = vec![format!("Date: {}", h.date), format!("From: {}", format_address(&h.from))];
     if !h.to.is_empty() {
@@ -317,6 +340,7 @@ pub fn message(h: &Headers, content: &[u8]) -> Vec<u8> {
         let refs: Vec<String> = h.references.iter().map(|r| format!("<{r}>")).collect();
         lines.push(format!("References: {}", refs.join(&format!("{CRLF} "))));
     }
+    lines.extend(h.extra.iter().map(|(name, value)| format!("{name}: {value}")));
     lines.push("MIME-Version: 1.0".into());
     lines.push(format!("User-Agent: Tern/{}", env!("CARGO_PKG_VERSION")));
     let mut out = lines.join(CRLF).into_bytes();

@@ -140,6 +140,8 @@ the implementation deliberately does less than the architecture describes
   can't be injected.
 - **Blob GC** runs 2 minutes after the profile opens and deletes unreferenced
   blobs older than 7 days.
+  - Storing a blob that exists already sets its modification time to now, under a lock shared with GC's check-and-delete. Otherwise a message moved by another client could lose its file: its old blob is unreferenced until the new row is committed, and GC may have read the references just before.
+  - A referenced blob without a file (found by GC or when opening the message) is marked as not downloaded, so the next sync fetches it again.
 
 ## Sync engine and offline queue
 
@@ -211,8 +213,8 @@ the implementation deliberately does less than the architecture describes
   use RFC 2047 and filenames RFC 2231.
 - **Outbox:** `outbox/<id>.eml` plus a `<id>.json` sidecar holding the SMTP
   envelope (Bcc is only in the envelope) and the retry state. Both files are
-  written atomically with fsync. Permanent failures (5xx, bad address) stay
-  in the outbox, marked `failed`, and are not retried.
+  written atomically with fsync. Permanent failures (5xx, bad address) are
+  not retried; the message opens in a composer again (see Drafts).
 - **After sending:** the copy goes to the Sent role folder through the normal
   offline queue (an Append op), and the original of a reply gets
   `\Answered`.
@@ -299,9 +301,25 @@ the implementation deliberately does less than the architecture describes
   could be built (addresses, keys, attachments) and queued. The composer
   hides while it waits, and comes back with the error so no text is lost.
   `SendResult` later reports the SMTP outcome.
+- **Account unread badge:** the sum over the account's folders, without Drafts, Sent, Trash and Junk (nothing there waits to be read) and without `\All` and `\Flagged` (they show messages of other folders again).
 - **Postponed:** tantivy body index (§13), server-side SEARCH fallback,
-  desktop notifications (open question), drafts folder sync, HTML compose,
   `mailto:` handling from other applications.
+
+## Drafts (`tern-app::drafts`)
+
+- **Two kinds of copy:** an autosave file per open composer (`drafts/<id>.json`, 3 s after a change), and, when the user saves, a message in the Drafts folder. Autosaving to the server would upload and expunge a message every few seconds.
+- **Autosave files hold the composer's fields only.** Files are referenced by path, and attachments of a reopened draft by content hash and the blob they came from, so autosaving stays cheap with large attachments. Files left by a crash open in a composer again at the next start.
+- **Never in clear if it may be sent encrypted:** with Encrypt on, `encrypt_when_possible` (recipients may still be missing), or a quote of decrypted mail, both copies are encrypted to the account's own key. Without a key, autosaving and saving are refused with a reason. Attachments of a reopened draft stay in memory (`tern-attachment:` entries) for the same reason.
+- **Saved drafts are ordinary messages:** Bcc is included, and the HTML version too for Markdown and HTML. `X-Tern-Draft` keeps the editor mode and the PGP choices; half-typed addresses go to `X-Tern-To`/`-Cc`/`-Bcc`. None of these fields are in sent mail. The text part isn't `format=flowed`, so it comes back exactly as typed. A message can never name local files to attach.
+- **Saving replaces the previous version** by appending the new one and then expunging the old one (not through Trash). If the old version is still waiting for its upload, the upload is cancelled.
+- **A draft the server refuses to store** (over quota, for example) is written to an autosave file and opened in a composer again: its local copy would otherwise be the only one, and dropped with the queued upload.
+- **No Drafts folder on the server:** `Drafts` is created next to the Sent folder.
+- **Late autosaves are discarded:** they run in the background and carry a number, so one that finishes after the message was sent or closed can't bring it back.
+- **Mail the SMTP server rejects for good** opens in a composer again, from the outbox copy (with Bcc from the envelope and the settings kept in `draft_state`), since sending already removed the draft. Exception: a message encrypted without a key of the sender's own can't be opened and stays in the outbox, marked `failed`.
+- **The version to replace is recognized by its content,** not only by its local id: SQLite reuses ids, and another client may have replaced the draft meanwhile. Queue ids are never reused while Tern runs, because a cancelled upload may still be in progress. Without UIDPLUS the uploaded copy is found by Message-ID (`ExpungeCopy`).
+- **Attachments keep their exact bytes:** mail-parser converts text parts to UTF-8 and returns the outer message for unencoded nested ones, so `render::attachment_bytes` decodes them itself. This also applies to saving attachments of received mail.
+- **Known limitation:** closing Tern right after saving a draft leaves the upload for the next start.
+- **Quitting:** composers are hidden while they send or save, but Qt's rule for quitting only looks at visible windows. Tern replaces it (`quitWithLastWindow`): it stays until hidden composers are done, and up to 30 s for a message to be sent.
 
 ## Composing formats, signatures, archiving
 

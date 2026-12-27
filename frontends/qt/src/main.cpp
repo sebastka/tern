@@ -1,3 +1,4 @@
+#include "composewindow.h"
 #include "core.h"
 #include "mainwindow.h"
 #include "messageview.h"
@@ -103,6 +104,7 @@ int main(int argc, char *argv[])
         QMessageBox::critical(nullptr, QStringLiteral("Tern"), qs(opened.message));
         return 1;
     }
+    quitWithLastWindow();
     MainWindow window(profile);
     window.show();
     const int rc = app.exec();

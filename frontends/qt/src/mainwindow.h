@@ -66,6 +66,9 @@ private:
     void toggleFlag();
     void viewSource();
     void openMailto(const QUrl &url);
+    // Open the selected message of a Drafts folder in the composer.
+    void editDraft();
+    bool inDrafts() const;
     void openDraft(const ffi::Draft &draft);
 
     void accountStatus(const QString &account, AccountState state, const QString &text);
@@ -104,6 +107,7 @@ private:
     ffi::ListColumn m_sortBy = ffi::ListColumn::Date;
     Qt::SortOrder m_sortOrder = Qt::DescendingOrder;
 
+    QAction *m_editDraftAct = nullptr;
     QAction *m_replyAct = nullptr;
     QAction *m_replyAllAct = nullptr;
     QAction *m_forwardAct = nullptr;
