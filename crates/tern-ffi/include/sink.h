@@ -32,6 +32,8 @@ public:
     virtual void draft_saved(std::uint64_t request, rust::String error, MessageKey message) const = 0;
     virtual void send_result(bool ok, rust::String text) const = 0;
     virtual void error(rust::String text) const = 0;
+    // Open this address in the user's browser (result of sign_in).
+    virtual void open_url(rust::String url) const = 0;
     virtual void raise_window(rust::String activation_token) const = 0;
     // A mailto: link clicked in another application.
     virtual void compose_mailto(rust::String url, rust::String activation_token) const = 0;

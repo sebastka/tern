@@ -182,6 +182,7 @@ reproduced. The app never rewrites a file behind the user's back.
   - `password.keyring = "<entry>"`, through the freedesktop Secret Service
     D-Bus API. Any provider works: KeePassXC, gnome-keyring, oo7 or KWallet.
     Tern depends on the spec, never on a specific provider.
+  - `[oauth2]` in an account file replaces both passwords (Gmail, Microsoft 365). The file names the provider and the user's own client id; the sign-in happens in the browser, and the refresh token is kept in the Secret Service, never in a file.
 
 Layout:
 ```
@@ -323,7 +324,7 @@ SQLite.
 user action is applied locally first, put into a queue and replayed against the
 server.
 
-- **IMAP extensions** we use when the server offers them: `IDLE`, `CONDSTORE`, `UIDPLUS`, `MOVE`, `SPECIAL-USE`. We fall back gracefully on servers without them. Not used yet: `LIST-STATUS` (would replace one `SELECT` per folder and poll), `QRESYNC`, `ESEARCH`, `COMPRESS=DEFLATE`.
+- **IMAP extensions** we use when the server offers them: `IDLE`, `CONDSTORE`, `UIDPLUS`, `MOVE`, `SPECIAL-USE`, `LIST-STATUS` (one request per poll instead of one `SELECT` per folder; needs `CONDSTORE` too) and `COMPRESS=DEFLATE`. We fall back gracefully on servers without them. Not used yet: `QRESYNC`, `ESEARCH`.
 - **Sync strategy per folder:**
   1. Check UIDVALIDITY. If it changed, drop the folder's index and resync.
   2. Find new and expunged messages by comparing UID lists, only if the message count or UIDNEXT changed. Use CONDSTORE for flag changes; without it, fetch all flags.
@@ -397,6 +398,7 @@ duplicating any of that.
 - **Data at rest:** encrypted messages are stored **encrypted**, as received.
   Decrypted content stays in memory and is never written to disk or to the
   search index.
+- **Subject:** sent inside the encrypted part (RFC 9788 header protection); servers see `[...]`. Can be turned off (`pgp.encrypt_subject`).
 - **Key lookup:** recipient keys come from the local keyring. WKD lookup
   (`gpg --locate-keys`) is optional. Autocrypt is postponed.
 - **S/MIME:** postponed. If we add it later, it would go through `gpgsm` in the
@@ -435,7 +437,8 @@ duplicating any of that.
 - [ ] Final project name, then check crates.io, Flathub and GitHub for conflicts.
 - [x] License: MIT OR Apache-2.0 (Rust convention; lets the crates be reused). All
       dependencies are permissive, and Qt is LGPLv3 (dynamically linked).
-- [ ] OAuth2 (Gmail, Microsoft 365): when, and how to configure it in files only.
+- [x] OAuth2 (Gmail, Microsoft 365): `[oauth2]` in the account file, tokens in the Secret Service (§5).
+- [ ] A registration of Tern's own with Google and Microsoft, so that users don't need a client id.
 - [x] Notifications: the freedesktop notification spec over D-Bus, sent from
       `tern-app` (shared by both frontends). Configured per key in tern.toml,
       profile.toml or an account file (`[notifications]`), with a folder list

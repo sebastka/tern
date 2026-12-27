@@ -147,7 +147,8 @@ pub struct Forwarded {
 }
 
 /// Build the message for the Drafts folder. With `encrypt_to` (the user's own
-/// key) the content is encrypted to them alone; the header fields aren't.
+/// key) the content and the subject are encrypted to them alone; the other
+/// header fields aren't.
 pub async fn build(
     draft: &Draft,
     from: &Address,
@@ -196,14 +197,16 @@ pub async fn build(
             )
         }
     };
+    let mut headers = compose::headers(draft, from, to, cc);
     let content = match encrypt_to {
         Some(key) => {
+            let (outer, content) = mime::protect_headers(&headers, &content);
+            headers = outer;
             let armored = gpg.encrypt(&content, &[], &[], None, Some(key)).await.map_err(|e| e.to_string())?;
             mime::encrypted_entity(&armored)
         }
         None => content,
     };
-    let mut headers = compose::headers(draft, from, to, cc);
     headers.extra = extra;
     Ok(mime::message(&headers, &content))
 }
@@ -356,7 +359,7 @@ pub async fn open(raw: &[u8], gpg: &Gpg) -> Result<Opened, String> {
         to: field("To", outer.to()),
         cc: field("Cc", outer.cc()),
         bcc: field("Bcc", outer.bcc()),
-        subject: outer.subject().unwrap_or_default().to_owned(),
+        subject: render::protected_subject(&inner, &r).or(outer.subject()).unwrap_or_default().to_owned(),
         body,
         format,
         in_reply_to: outer.in_reply_to().as_text().unwrap_or_default().to_owned(),

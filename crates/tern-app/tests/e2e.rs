@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tern_app::*;
 use tern_core::Flags;
 use tern_core::backend::MailBackend;
-use tern_imap::{ImapBackend, ImapSettings, Security};
+use tern_imap::{Credentials, ImapBackend, ImapSettings, Security};
 
 struct Env {
     _root: tempfile::TempDir,
@@ -73,7 +73,8 @@ password.command = "echo pass"
         port: ip.parse().ok()?,
         security: Security::Plaintext,
         username,
-        password: "pass".into(),
+        credentials: Credentials::Password("pass".into()),
+        compress: true,
     };
     Some((Env { _root: root, app, rx }, settings))
 }

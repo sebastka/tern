@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tern_app::*;
 use tern_core::Flags;
 use tern_core::backend::MailBackend;
-use tern_imap::{ImapBackend, ImapSettings, Security};
+use tern_imap::{Credentials, ImapBackend, ImapSettings, Security};
 
 struct Running {
     app: App,
@@ -240,6 +240,7 @@ fn drafts_to_be_encrypted_never_reach_the_disk_in_clear() {
     let mut d = r.app.new_draft("local");
     assert!(!d.encrypt);
     d.body = secret.into();
+    d.subject = format!("About {secret}");
     r.app.autosave_draft(d.clone());
     until("autosave", || !autosaves(root.path()).is_empty());
     assert_eq!(leaks(), Vec::<PathBuf>::new());
@@ -250,8 +251,33 @@ fn drafts_to_be_encrypted_never_reach_the_disk_in_clear() {
     assert_eq!(restored.body, secret);
     let key = r.save(&restored).unwrap();
     assert_eq!(leaks(), Vec::<PathBuf>::new());
+    // The list knows the subject only while it has seen the message decrypted.
+    let subject = |r: &Running| {
+        let folder = r.app.folder_tree().into_iter().find(|n| n.path == "Drafts").unwrap().folder;
+        r.app.open_list(FolderKey { account: "local".into(), folder }, false, "", false, Default::default());
+        r.app.list_rows(0, 1)[0].subject.clone()
+    };
+    assert_eq!(subject(&r), restored.subject);
+    drop(r);
+    let r = start(root.path());
+    assert_eq!(subject(&r), "[...]");
+    r.app.open_message(key.clone(), false);
+    until("the decrypted subject", || r.app.list_rows(0, 1)[0].subject == restored.subject);
     r.app.edit_draft(key);
-    assert_eq!(r.composer().body, secret);
+    let mut d = r.composer();
+    assert_eq!((d.body.as_str(), &d.subject), (secret, &restored.subject));
+
+    // Waiting in the outbox: the server can't be reached.
+    d.to = "me@example.org".into();
+    d.encrypt = true;
+    r.app.send(d);
+    let error = r.wait("queued", |e| match e {
+        Event::DraftQueued { error, .. } => Some(error.clone()),
+        _ => None,
+    });
+    assert_eq!(error, "");
+    assert!(files_below(&data).iter().any(|f| f.to_string_lossy().contains("outbox")));
+    assert_eq!(leaks(), Vec::<PathBuf>::new());
     drop(r);
 
     // Quoting decrypted mail without a key to encrypt the draft to: refused,
@@ -284,7 +310,8 @@ fn drafts_folder_on_the_server() {
         port: port.parse().unwrap(),
         security: Security::Plaintext,
         username: user,
-        password: "pass".into(),
+        credentials: Credentials::Password("pass".into()),
+        compress: true,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     // Bodies in Drafts on the server, and whether all have \Draft.

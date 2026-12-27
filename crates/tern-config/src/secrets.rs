@@ -71,21 +71,46 @@ async fn run_command(cmd: &str) -> Result<String, SecretError> {
 }
 
 async fn keyring_lookup(spec: &str) -> Result<String, SecretError> {
-    let err = |e: secret_service::Error| SecretError::Keyring(e.to_string());
-    let attrs = keyring_attributes(spec);
-    let attrs_ref: HashMap<&str, &str> = attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let ss = SecretService::connect(EncryptionType::Dh).await.map_err(err)?;
-    let found = ss.search_items(attrs_ref).await.map_err(err)?;
-    let item = match found.unlocked.into_iter().next() {
-        Some(i) => i,
-        None => {
-            let item = found.locked.into_iter().next().ok_or_else(|| SecretError::NotFound(spec.to_owned()))?;
-            item.unlock().await.map_err(err)?;
-            item
+    keyring_get(&keyring_attributes(spec)).await?.ok_or_else(|| SecretError::NotFound(spec.to_owned()))
+}
+
+fn keyring_error(e: secret_service::Error) -> SecretError {
+    SecretError::Keyring(e.to_string())
+}
+
+fn as_refs(attrs: &HashMap<String, String>) -> HashMap<&str, &str> {
+    attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+}
+
+/// The secret with these attributes. May prompt to unlock the keyring.
+pub async fn keyring_get(attrs: &HashMap<String, String>) -> Result<Option<String>, SecretError> {
+    let ss = SecretService::connect(EncryptionType::Dh).await.map_err(keyring_error)?;
+    let found = ss.search_items(as_refs(attrs)).await.map_err(keyring_error)?;
+    let item = match (found.unlocked.into_iter().next(), found.locked.into_iter().next()) {
+        (Some(i), _) => i,
+        (None, Some(i)) => {
+            i.unlock().await.map_err(keyring_error)?;
+            i
         }
+        (None, None) => return Ok(None),
     };
-    let secret = item.get_secret().await.map_err(err)?;
-    String::from_utf8(secret).map_err(|_| SecretError::Keyring("secret is not UTF-8".into()))
+    let secret = item.get_secret().await.map_err(keyring_error)?;
+    String::from_utf8(secret).map(Some).map_err(|_| SecretError::Keyring("secret is not UTF-8".into()))
+}
+
+/// Store a secret in the default keyring, replacing one with the same
+/// attributes. May prompt to unlock it.
+pub async fn keyring_set(label: &str, attrs: &HashMap<String, String>, secret: &str) -> Result<(), SecretError> {
+    let ss = SecretService::connect(EncryptionType::Dh).await.map_err(keyring_error)?;
+    let collection = ss.get_default_collection().await.map_err(keyring_error)?;
+    if collection.is_locked().await.map_err(keyring_error)? {
+        collection.unlock().await.map_err(keyring_error)?;
+    }
+    collection
+        .create_item(label, as_refs(attrs), secret.as_bytes(), true, "text/plain")
+        .await
+        .map(|_| ())
+        .map_err(keyring_error)
 }
 
 #[cfg(test)]
@@ -100,6 +125,21 @@ mod tests {
         let b = keyring_attributes("posteo");
         assert_eq!(b["service"], "tern");
         assert_eq!(b["entry"], "posteo");
+    }
+
+    /// Needs an unlocked throwaway keyring: run in `dbus-run-session`.
+    #[tokio::test]
+    async fn keyring_replaces() {
+        if std::env::var_os("TERN_TEST_KEYRING").is_none() {
+            return;
+        }
+        let attrs = HashMap::from([("service".to_owned(), "tern-test".to_owned())]);
+        assert_eq!(keyring_get(&attrs).await.unwrap(), None);
+        for secret in ["one", "two"] {
+            keyring_set("Tern test", &attrs, secret).await.unwrap();
+            assert_eq!(keyring_get(&attrs).await.unwrap().as_deref(), Some(secret));
+        }
+        assert_eq!(keyring_lookup("service=tern-test").await.unwrap(), "two");
     }
 
     #[tokio::test]

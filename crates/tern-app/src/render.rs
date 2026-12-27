@@ -43,6 +43,8 @@ pub struct Rendered {
     pub cids: HashMap<String, (String, Vec<u8>)>,
     pub encrypted: bool,
     pub decryption_failed: bool,
+    /// `subject` comes from the encrypted part.
+    pub subject_decrypted: bool,
     pub signature: SignatureState,
     pub signature_text: String,
     /// All header fields of the outer message, in order: (name, value).
@@ -294,6 +296,16 @@ pub(crate) async fn unwrap_pgp(raw: &[u8], gpg: &Gpg, r: &mut Rendered) -> Optio
     Some(content)
 }
 
+/// The subject from the encrypted part of a message, if the sender protected
+/// it (RFC 9788, or the older `protected-headers`). `content` is the result of
+/// [`unwrap_pgp`] and `r` what it found. Other fields inside are ignored:
+/// addresses always are what the servers saw.
+pub(crate) fn protected_subject<'a>(content: &'a Message<'_>, r: &Rendered) -> Option<&'a str> {
+    let root = content.parts.first()?;
+    let protected = ct_param(root, "hp").is_some() || ct_param(root, "protected-headers").is_some();
+    content.subject().filter(|_| protected && r.encrypted && !r.decryption_failed)
+}
+
 /// Render a raw message. Never fails: problems are shown in the document.
 pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
     let parser = MessageParser::default();
@@ -335,6 +347,11 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
         r.text_doc = text_document(&r.text);
         return r;
     };
+
+    if let Some(s) = protected_subject(&body, &r).map(str::to_owned) {
+        r.subject = s;
+        r.subject_decrypted = true;
+    }
 
     let mut text = body_text(&body);
     // Legacy inline PGP (read only). The PGP data lives in the text part, so

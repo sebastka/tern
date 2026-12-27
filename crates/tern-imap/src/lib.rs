@@ -9,12 +9,13 @@ pub mod utf7;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_imap::imap_proto::rfc4315::UidSetMember;
-use async_imap::imap_proto::{self, Response, ResponseCode, Status};
-use async_imap::types::{Fetch, Flag, NameAttribute};
-use async_imap::{Client, Session};
+use async_imap::imap_proto::{self, MailboxDatum, NameAttribute, Response, ResponseCode, Status, StatusAttribute};
+use async_imap::types::{Fetch, Flag};
+use async_imap::{Authenticator, Client, Session};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use tern_core::backend::{BackendError, BackendResult, MailBackend, WaitOutcome};
@@ -35,13 +36,30 @@ pub enum Security {
     Plaintext,
 }
 
+/// Gives out OAuth 2.0 access tokens. They expire within hours, so every
+/// connection asks for one.
+#[async_trait]
+pub trait TokenSource: Send + Sync {
+    /// A valid token; `rejected` is one the server just refused.
+    async fn token(&self, rejected: Option<&str>) -> BackendResult<String>;
+}
+
+#[derive(Clone)]
+pub enum Credentials {
+    Password(String),
+    /// Log in with SASL XOAUTH2.
+    OAuth(Arc<dyn TokenSource>),
+}
+
 #[derive(Clone)]
 pub struct ImapSettings {
     pub host: String,
     pub port: u16,
     pub security: Security,
     pub username: String,
-    pub password: String,
+    pub credentials: Credentials,
+    /// Compress the connection if the server can.
+    pub compress: bool,
 }
 
 impl fmt::Debug for ImapSettings {
@@ -63,9 +81,35 @@ pub struct ImapBackend {
     settings: ImapSettings,
     session: Option<Session<Conn>>,
     caps: BackendCaps,
+    list_status: Option<String>,
     /// EXISTS of the currently selected mailbox, to skip `1:*` fetches on
     /// empty folders.
     selected: Option<(String, u32)>,
+    /// The server refused an extension it had announced: don't try again.
+    no_compress: bool,
+    no_list_status: bool,
+}
+
+/// What a session was opened with.
+struct Opened {
+    session: Session<Conn>,
+    caps: BackendCaps,
+    /// Return options for LIST, if the server has LIST-STATUS.
+    list_status: Option<String>,
+}
+
+/// SASL XOAUTH2, as Google and Microsoft define it.
+struct Xoauth2 {
+    /// Sent once; a second challenge describes an error and wants an empty
+    /// answer.
+    response: Option<String>,
+}
+
+impl Authenticator for Xoauth2 {
+    type Response = String;
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        self.response.take().unwrap_or_default()
+    }
 }
 
 type ImapErr = async_imap::error::Error;
@@ -148,7 +192,15 @@ fn flag_list(flags: Flags) -> String {
 impl ImapBackend {
     /// Create a backend; no connection is made until first use.
     pub fn new(settings: ImapSettings) -> Self {
-        Self { settings, session: None, caps: BackendCaps::default(), selected: None }
+        Self {
+            settings,
+            session: None,
+            caps: BackendCaps::default(),
+            selected: None,
+            list_status: None,
+            no_compress: false,
+            no_list_status: false,
+        }
     }
 
     /// Connect and log in now (to check credentials).
@@ -156,7 +208,8 @@ impl ImapBackend {
         self.session().await.map(|_| ())
     }
 
-    async fn open(&self) -> BackendResult<(Session<Conn>, BackendCaps)> {
+    /// Connect up to the point where the server expects a login.
+    async fn dial(&self) -> BackendResult<Client<Conn>> {
         let s = &self.settings;
         let conn_err = |e: std::io::Error| BackendError::Connection(format!("{}:{}: {e}", s.host, s.port));
         let tcp = tokio::time::timeout(OP_TIMEOUT, conn::tcp(&s.host, s.port))
@@ -177,10 +230,41 @@ impl ImapBackend {
         if s.security != Security::StartTls {
             read_greeting(&mut client).await?;
         }
-        let mut session = client.login(&s.username, &s.password).await.map_err(|(e, _)| match e {
+        Ok(client)
+    }
+
+    async fn login(&self) -> BackendResult<Session<Conn>> {
+        let user = &self.settings.username;
+        let refused = |e| match e {
             ImapErr::No(m) | ImapErr::Bad(m) => BackendError::Auth(m),
             e => map_err(e),
-        })?;
+        };
+        let source = match &self.settings.credentials {
+            Credentials::Password(password) => {
+                return self.dial().await?.login(user, password).await.map_err(|(e, _)| refused(e));
+            }
+            Credentials::OAuth(source) => source,
+        };
+        let mut rejected: Option<String> = None;
+        loop {
+            let token = source.token(rejected.as_deref()).await?;
+            let auth = Xoauth2 { response: Some(format!("user={user}\x01auth=Bearer {token}\x01\x01")) };
+            let client = self.dial().await?;
+            let r = timed(async { client.authenticate("XOAUTH2", auth).await.map_err(|(e, _)| e) }).await;
+            match r.map_err(refused) {
+                // Tokens can be revoked before they expire: once more with a
+                // new one.
+                Err(BackendError::Auth(m)) if rejected.is_none() => {
+                    debug!("access token refused: {m}");
+                    rejected = Some(token);
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn open(&mut self) -> BackendResult<Opened> {
+        let mut session = self.login().await?;
         let c = timed(session.capabilities()).await.map_err(map_err)?;
         let caps = BackendCaps {
             condstore: c.has_str("CONDSTORE") || c.has_str("QRESYNC"),
@@ -189,16 +273,35 @@ impl ImapBackend {
             move_: c.has_str("MOVE"),
             uidplus: c.has_str("UIDPLUS"),
         };
-        info!(host = %s.host, ?caps, "IMAP session established");
-        Ok((session, caps))
+        let list_status = c.has_str("LIST-STATUS").then(|| {
+            let special_use = if c.has_str("SPECIAL-USE") { "SPECIAL-USE " } else { "" };
+            let modseq = if caps.condstore { " HIGHESTMODSEQ" } else { "" };
+            format!("{special_use}STATUS (MESSAGES UIDNEXT UIDVALIDITY{modseq})")
+        });
+        let compress = self.settings.compress && !self.no_compress && c.has_str("COMPRESS=DEFLATE");
+        if compress {
+            match timed(session.compress(|s| Conn::Deflate(Box::new(s)))).await {
+                Ok(s) => session = s,
+                Err(e) => {
+                    // The session is gone with the error.
+                    debug!("COMPRESS failed, going on without: {e}");
+                    self.no_compress = true;
+                    session = self.login().await?;
+                }
+            }
+        }
+        let compressed = compress && !self.no_compress;
+        info!(host = %self.settings.host, ?caps, list_status = list_status.is_some(), compressed, "IMAP session established");
+        Ok(Opened { session, caps, list_status })
     }
 
     async fn session(&mut self) -> BackendResult<&mut Session<Conn>> {
         if self.session.is_none() {
-            let (session, caps) = self.open().await?;
-            self.caps = caps;
+            let opened = self.open().await?;
+            self.caps = opened.caps;
+            self.list_status = opened.list_status;
             self.selected = None;
-            self.session = Some(session);
+            self.session = Some(opened.session);
         }
         Ok(self.session.as_mut().expect("just set"))
     }
@@ -272,29 +375,43 @@ async fn collect_until_done(s: &mut Session<Conn>, id: &imap_proto::RequestId) -
     }
 }
 
-#[async_trait]
-impl MailBackend for ImapBackend {
-    fn caps(&self) -> BackendCaps {
-        self.caps
-    }
+/// Folders and (with LIST-STATUS) their state, by wire name.
+#[derive(Default)]
+struct Listing {
+    folders: Vec<RemoteFolder>,
+    states: HashMap<String, FolderStatus>,
+}
 
-    async fn list_folders(&mut self) -> BackendResult<Vec<RemoteFolder>> {
-        let s = self.session().await?;
-        let r = timed(async {
-            let names: Vec<_> = s.list(Some(""), Some("*")).await?.try_collect().await?;
-            Ok(names)
-        })
-        .await;
-        let names = self.done(r)?;
-        let mut out: Vec<RemoteFolder> = names
-            .iter()
-            .filter_map(|n| {
+/// INBOX in one spelling; other names as they are, except that the parser
+/// leaves the escapes of quoted strings in.
+fn wire_key(name: &str) -> String {
+    if name.eq_ignore_ascii_case("INBOX") {
+        return "INBOX".to_owned();
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' => chars.next_if(|n| matches!(n, '"' | '\\')).unwrap_or(c),
+            c => c,
+        });
+    }
+    out
+}
+
+impl Listing {
+    fn add(&mut self, r: &Response<'_>) {
+        match r {
+            Response::MailboxData(MailboxDatum::List(l)) => {
                 let mut role = None;
                 let mut selectable = true;
-                for a in n.attributes() {
+                for a in &l.name_attributes {
                     match a {
                         NameAttribute::NoSelect => selectable = false,
-                        NameAttribute::Extension(e) if e.eq_ignore_ascii_case("\\NonExistent") => return None,
+                        NameAttribute::Extension(e) if e.eq_ignore_ascii_case("\\NonExistent") => {
+                            // Only the parent of others.
+                            selectable = false
+                        }
                         NameAttribute::All => role = Some(FolderRole::All),
                         NameAttribute::Archive => role = Some(FolderRole::Archive),
                         NameAttribute::Drafts => role = Some(FolderRole::Drafts),
@@ -305,19 +422,89 @@ impl MailBackend for ImapBackend {
                         _ => {}
                     }
                 }
-                let wire = n.name();
-                let inbox = wire.eq_ignore_ascii_case("INBOX");
-                Some(RemoteFolder {
-                    name: if inbox { "INBOX".to_owned() } else { utf7::decode(wire) },
-                    delimiter: n.delimiter().map(str::to_owned),
-                    role: if inbox { Some(FolderRole::Inbox) } else { role },
-                    selectable,
-                })
-            })
-            .collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out.dedup_by(|a, b| a.name == b.name);
-        Ok(out)
+                // The wire name for now: STATUS refers to it.
+                let name = wire_key(&l.name);
+                if name == "INBOX" {
+                    role = Some(FolderRole::Inbox);
+                }
+                let delimiter = l.delimiter.as_deref().map(str::to_owned);
+                self.folders.push(RemoteFolder { name, delimiter, role, selectable, status: None });
+            }
+            Response::MailboxData(MailboxDatum::Status { mailbox, status }) => {
+                let mut st = FolderStatus::default();
+                let (mut exists, mut uidvalidity) = (None, None);
+                for a in status {
+                    match a {
+                        StatusAttribute::Messages(n) => exists = Some(*n),
+                        StatusAttribute::UidNext(n) => st.uidnext = Some(*n),
+                        StatusAttribute::UidValidity(n) => uidvalidity = Some(*n),
+                        StatusAttribute::HighestModSeq(n) => st.highestmodseq = Some(*n),
+                        _ => {}
+                    }
+                }
+                if let (Some(exists), Some(uidvalidity)) = (exists, uidvalidity) {
+                    self.states.insert(wire_key(mailbox), FolderStatus { exists, uidvalidity, ..st });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> Vec<RemoteFolder> {
+        for f in &mut self.folders {
+            f.status = self.states.remove(&f.name);
+            f.name = utf7::decode(&f.name);
+        }
+        self.folders.sort_by(|a, b| a.name.cmp(&b.name));
+        self.folders.dedup_by(|a, b| a.name == b.name);
+        self.folders
+    }
+}
+
+async fn run_list(s: &mut Session<Conn>, cmd: &str) -> Result<Vec<RemoteFolder>, ImapErr> {
+    let id = s.run_command(cmd).await?;
+    let mut listing = Listing::default();
+    loop {
+        // Per answer: thousands of folders with their state can take a while.
+        let r = timed(async { s.read_response().await?.ok_or(ImapErr::ConnectionLost) }).await?;
+        match r.parsed() {
+            Response::Done { tag, status, outcome } if *tag == id => {
+                let info = outcome.information.as_deref().unwrap_or("").to_owned();
+                return match status {
+                    Status::Ok => Ok(listing.finish()),
+                    Status::No => Err(ImapErr::No(info)),
+                    _ => Err(ImapErr::Bad(info)),
+                };
+            }
+            r => listing.add(r),
+        }
+    }
+}
+
+#[async_trait]
+impl MailBackend for ImapBackend {
+    fn caps(&self) -> BackendCaps {
+        self.caps
+    }
+
+    async fn list_folders(&mut self) -> BackendResult<Vec<RemoteFolder>> {
+        // Connect first: capabilities are only known afterwards.
+        self.session().await?;
+        if let Some(options) = self.list_status.clone().filter(|_| !self.no_list_status) {
+            let s = self.session().await?;
+            let r = run_list(s, &format!("LIST \"\" \"*\" RETURN ({options})")).await;
+            match r {
+                // Announced, but it doesn't work: the plain command does.
+                Err(ImapErr::No(m) | ImapErr::Bad(m)) => {
+                    debug!("LIST with STATUS refused: {m}");
+                    self.no_list_status = true;
+                }
+                r => return self.done(r),
+            }
+        }
+        let s = self.session().await?;
+        let r = run_list(s, "LIST \"\" \"*\"").await;
+        self.done(r)
     }
 
     async fn select(&mut self, folder: &str) -> BackendResult<FolderStatus> {

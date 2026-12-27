@@ -837,7 +837,7 @@ mod tests {
     use super::*;
 
     fn folder(name: &str, role: Option<FolderRole>) -> RemoteFolder {
-        RemoteFolder { name: name.into(), delimiter: Some("/".into()), role, selectable: true }
+        RemoteFolder { name: name.into(), delimiter: Some("/".into()), role, selectable: true, status: None }
     }
 
     fn header(uid: u32, mid: &str, subject: &str) -> (RemoteHeader, Envelope) {

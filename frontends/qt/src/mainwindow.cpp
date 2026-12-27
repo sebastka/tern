@@ -114,7 +114,18 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     m_issuesButton->setAutoRaise(true);
     m_issuesButton->hide();
     connect(m_issuesButton, &QToolButton::clicked, this, &MainWindow::showConfigIssues);
+    m_signInButton = new QToolButton(this);
+    m_signInButton->setIcon(QIcon::fromTheme(QStringLiteral("dialog-password")));
+    m_signInButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_signInButton->setAutoRaise(true);
+    m_signInButton->setToolTip(tr("Sign in with your web browser"));
+    m_signInButton->hide();
+    connect(m_signInButton, &QToolButton::clicked, this, [this] {
+        if (!m_signIn.isEmpty())
+            core().sign_in(rs(m_signIn.firstKey()));
+    });
     statusBar()->addWidget(m_status, 1);
+    statusBar()->addPermanentWidget(m_signInButton);
     statusBar()->addPermanentWidget(m_issuesButton);
     statusBar()->addPermanentWidget(m_progress);
 
@@ -138,6 +149,10 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
             QMessageBox::warning(this, tr("Sending Mail"), text);
     });
     connect(b, &EventBridge::error, this, [this](const QString &text) { statusBar()->showMessage(text, 10000); });
+    connect(b, &EventBridge::openUrl, this, [this](const QString &url) {
+        openExternally(QUrl::fromEncoded(url.toUtf8()));
+        statusBar()->showMessage(tr("Finish signing in in your web browser"), 10000);
+    });
     connect(b, &EventBridge::raiseWindow, this, &MainWindow::raiseFromOtherInstance);
     connect(b, &EventBridge::composeMailto, this, [this](const QString &url, const QString &token) {
         // The composer takes the focus, not this window.
@@ -325,7 +340,6 @@ void MainWindow::restoreState()
     restoreGeometry(m_settings->value(QStringLiteral("geometry")).toByteArray());
     QMainWindow::restoreState(m_settings->value(QStringLiteral("windowState")).toByteArray());
     m_hsplit->restoreState(m_settings->value(QStringLiteral("hsplit")).toByteArray());
-    m_vsplit->restoreState(m_settings->value(QStringLiteral("vsplit")).toByteArray());
     m_view->setShowAllHeaders(m_settings->value(QStringLiteral("allHeaders"), false).toBool());
     if (m_settings->contains(QStringLiteral("threaded"))) {
         m_threaded = m_settings->value(QStringLiteral("threaded")).toBool();
@@ -341,8 +355,7 @@ void MainWindow::saveState()
     m_settings->setValue(QStringLiteral("geometry"), saveGeometry());
     m_settings->setValue(QStringLiteral("windowState"), QMainWindow::saveState());
     m_settings->setValue(QStringLiteral("hsplit"), m_hsplit->saveState());
-    m_settings->setValue(QStringLiteral("vsplit"), m_vsplit->saveState());
-    saveListHeader();
+    saveListLayout();
     m_settings->setValue(QStringLiteral("threaded"), m_threaded);
     m_settings->setValue(QStringLiteral("searchAllFolders"), m_allFoldersAct->isChecked());
     m_settings->setValue(QStringLiteral("allHeaders"), m_view->showsAllHeaders());
@@ -376,20 +389,23 @@ static QString columnName(MessageListModel::Column c)
     }
 }
 
-// Column widths are kept per column set, so switching layouts in the config
-// and back restores them.
-static QString headerKey(const QList<MessageListModel::Column> &columns)
+static QString splitterKey(bool wide) { return wide ? QStringLiteral("vsplitWide") : QStringLiteral("vsplit"); }
+
+// Column widths are kept per layout and column set, so switching them in the
+// config and back restores them.
+static QString headerKey(const QList<MessageListModel::Column> &columns, bool wide)
 {
     QStringList names;
     for (const auto c : columns)
         names << columnName(c);
-    return QStringLiteral("listHeader/") + names.join(u'-');
+    return (wide ? QStringLiteral("listHeaderWide/") : QStringLiteral("listHeader/")) + names.join(u'-');
 }
 
-void MainWindow::saveListHeader()
+void MainWindow::saveListLayout()
 {
+    m_settings->setValue(splitterKey(m_wide), m_vsplit->saveState());
     if (!m_listModel->columns().isEmpty())
-        m_settings->setValue(headerKey(m_listModel->columns()), m_list->header()->saveState());
+        m_settings->setValue(headerKey(m_listModel->columns(), m_wide), m_list->header()->saveState());
 }
 
 bool MainWindow::applyListLayout()
@@ -400,14 +416,23 @@ bool MainWindow::applyListLayout()
     for (const auto c : layout.columns)
         columns << c;
     const auto order = layout.descending ? Qt::DescendingOrder : Qt::AscendingOrder;
-    const bool sameColumns = m_layoutApplied && columns == m_listModel->columns();
+    const bool wide = core().wide_layout();
+    const bool sameColumns = m_layoutApplied && wide == m_wide && columns == m_listModel->columns();
     if (sameColumns && layout.sort_by == m_sortBy && order == m_sortOrder)
         return false;
 
     QHeaderView *h = m_list->header();
     if (!sameColumns) {
         if (m_layoutApplied)
-            saveListHeader();
+            saveListLayout();
+        if (!m_layoutApplied || wide != m_wide) {
+            // The saved state has the direction, too: set it last.
+            if (!m_vsplit->restoreState(m_settings->value(splitterKey(wide)).toByteArray())
+                && (wide || m_layoutApplied))
+                m_vsplit->setSizes(wide ? QList<int>{500, 600} : QList<int>{300, 600});
+            m_vsplit->setOrientation(wide ? Qt::Horizontal : Qt::Vertical);
+            m_wide = wide;
+        }
         m_listModel->setColumns(columns);
         for (int i = 0; i < columns.size(); ++i) {
             switch (columns[i]) {
@@ -429,14 +454,14 @@ bool MainWindow::applyListLayout()
                 break;
             default:
                 h->setSectionResizeMode(i, QHeaderView::Interactive);
-                h->resizeSection(i, 220);
+                h->resizeSection(i, wide ? 140 : 220);
                 break;
             }
         }
-        QVariant saved = m_settings->value(headerKey(columns));
+        QVariant saved = m_settings->value(headerKey(columns, wide));
         // Before columns were configurable, the (then fixed) default layout
         // was saved under "listHeader".
-        if (!saved.isValid() && headerKey(columns) == u"listHeader/flag-subject-correspondent-date-attachment")
+        if (!saved.isValid() && headerKey(columns, wide) == u"listHeader/flag-subject-correspondent-date-attachment")
             saved = m_settings->value(QStringLiteral("listHeader"));
         if (saved.isValid())
             h->restoreState(saved.toByteArray());
@@ -901,7 +926,20 @@ void MainWindow::accountStatus(const QString &account, AccountState state, const
     case AccountState::Error:
         s = tr("%1: %2").arg(name, text);
         break;
+    case AccountState::SignIn:
+        s = tr("%1: sign-in needed").arg(name);
+        // Why: not signed in yet, or what the server said.
+        m_signInButton->setToolTip(tr("Sign in with your web browser (%1)").arg(text));
+        break;
     }
+    // One at a time; the next account follows once this one is done.
+    if (state == AccountState::SignIn)
+        m_signIn.insert(account, name);
+    else if (state != AccountState::Connecting)
+        m_signIn.remove(account);
+    if (!m_signIn.isEmpty())
+        m_signInButton->setText(tr("Sign In to %1").arg(m_signIn.first()));
+    m_signInButton->setVisible(!m_signIn.isEmpty());
     if (s.isEmpty())
         m_accountStatus.remove(account);
     else
@@ -930,6 +968,7 @@ void MainWindow::configChanged(const QStringList &issues)
     // New columns or sort order: the core sorts when the list is opened.
     if (applyListLayout() && !m_folder.account.isEmpty())
         reopenList();
+    m_view->applyColorScheme();
     updateActions();
     m_issues = issues;
     m_issuesButton->setVisible(!issues.isEmpty());

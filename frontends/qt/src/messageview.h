@@ -90,6 +90,8 @@ public:
     void scrollPage(bool down, const std::function<void()> &atEnd = {});
     // Open the source window for the displayed message.
     void viewSource();
+    // Follow `[ui] dark_html` and the desktop's light or dark theme.
+    void applyColorScheme();
 
 Q_SIGNALS:
     void mailtoClicked(const QUrl &url);

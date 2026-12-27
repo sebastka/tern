@@ -1,6 +1,7 @@
 //! Folder synchronization (ARCHITECTURE.md §9).
 //!
-//! Per folder:
+//! Folders whose state came with the folder list (IMAP LIST-STATUS) and hasn't
+//! changed are left alone. Per other folder:
 //! 1. UIDVALIDITY changed → drop the folder's index.
 //! 2. Membership: if EXISTS and UIDNEXT are unchanged nothing was added or
 //!    expunged; otherwise diff the UID lists.
@@ -8,7 +9,7 @@
 //! 4. Headers of new messages first (newest first), bodies later in a separate
 //!    pass, so the list fills quickly.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tracing::{debug, info};
 
@@ -62,8 +63,9 @@ impl SyncContext<'_> {
         (self.events)(e);
     }
 
-    /// Refresh the folder list.
-    pub async fn sync_folder_list(&self, backend: &mut dyn MailBackend) -> Result<()> {
+    /// Refresh the folder list. Returns the state of the folders, by name, as
+    /// far as the server sent it along.
+    pub async fn sync_folder_list(&self, backend: &mut dyn MailBackend) -> Result<HashMap<String, FolderStatus>> {
         let mut remote = backend.list_folders().await?;
         for f in &mut remote {
             if f.role.is_none() {
@@ -73,7 +75,18 @@ impl SyncContext<'_> {
         if self.store.sync_folder_list(&remote)? {
             self.emit(SyncEvent::FolderListChanged);
         }
-        Ok(())
+        Ok(remote.into_iter().filter_map(|f| Some((f.name, f.status?))).collect())
+    }
+
+    /// Is the local index of `folder` as new as `status`? Only certain with
+    /// CONDSTORE: flag changes don't show in the other values.
+    pub fn is_current(&self, folder: &Folder, status: &FolderStatus) -> Result<bool> {
+        Ok(folder.uidvalidity == Some(status.uidvalidity)
+            && status.uidnext.is_some()
+            && folder.uidnext == status.uidnext
+            && status.highestmodseq.is_some()
+            && folder.highestmodseq == status.highestmodseq
+            && self.store.uids(folder.id)?.len() as u32 == status.exists)
     }
 
     /// Folders to sync, INBOX first, then by name.
@@ -207,9 +220,14 @@ impl SyncContext<'_> {
     pub async fn sync_account(&self, backend: &mut dyn MailBackend) -> Result<crate::ops::ReplayReport> {
         let mut report = crate::ops::ReplayReport::default();
         crate::ops::replay(self.store, self.blobs, backend, &mut report).await?;
-        self.sync_folder_list(backend).await?;
+        let states = self.sync_folder_list(backend).await?;
         let folders = self.sync_order()?;
         for f in &folders {
+            if let Some(s) = states.get(&f.name)
+                && self.is_current(f, s)?
+            {
+                continue;
+            }
             self.sync_folder(backend, f).await?;
         }
         for f in &folders {

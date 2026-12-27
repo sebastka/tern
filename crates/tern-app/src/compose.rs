@@ -199,6 +199,8 @@ fn content_type_for(name: &str) -> &'static str {
 pub struct Sender<'a> {
     pub from: Address,
     pub pgp_key: Option<&'a str>,
+    /// `[pgp] encrypt_subject`
+    pub encrypt_subject: bool,
 }
 
 /// A message ready for the outbox.
@@ -207,7 +209,8 @@ pub struct Built {
     pub from: String,
     /// To + Cc + Bcc.
     pub recipients: Vec<String>,
-    pub subject: String,
+    /// The subject is only inside the encrypted part.
+    pub subject_hidden: bool,
 }
 
 /// The attachments of a draft: local files, attachments kept in memory
@@ -288,7 +291,18 @@ pub async fn build(
         }
     };
 
+    let mut headers = headers(draft, &sender.from, to, cc);
+    // A reply to an encrypted message repeats its subject, which may have been
+    // hidden: never give that away.
+    let subject_hidden = draft.encrypt && (sender.encrypt_subject || draft.encryption_required);
     let content = if draft.encrypt {
+        let content = if subject_hidden {
+            let (outer, inner) = mime::protect_headers(&headers, &content);
+            headers = outer;
+            inner
+        } else {
+            content
+        };
         let keys = gpg.resolve_recipients(&visible).await.map_err(|e| e.to_string())?;
         let hidden_keys = gpg.resolve_recipients(&hidden).await.map_err(|e| e.to_string())?;
         let sign_key = if draft.sign { Some(sender.pgp_key.ok_or("no PGP key configured for signing")?) } else { None };
@@ -303,13 +317,7 @@ pub async fn build(
         content
     };
 
-    let headers = headers(draft, &sender.from, to, cc);
-    Ok(Built {
-        raw: mime::message(&headers, &content),
-        from: sender.from.email.clone(),
-        recipients,
-        subject: draft.subject.clone(),
-    })
+    Ok(Built { raw: mime::message(&headers, &content), from: sender.from.email.clone(), recipients, subject_hidden })
 }
 
 /// A Message-ID without brackets, whitespace or line breaks (these end up
@@ -386,7 +394,8 @@ mod tests {
     #[tokio::test]
     async fn builds_markdown_and_html_messages() {
         let gpg = Gpg::new("gpg");
-        let sender = Sender { from: Address { name: None, email: "me@x.org".into() }, pgp_key: None };
+        let sender =
+            Sender { from: Address { name: None, email: "me@x.org".into() }, pgp_key: None, encrypt_subject: true };
         let d = Draft {
             to: "a@x.org".into(),
             subject: "Hi".into(),
@@ -409,7 +418,11 @@ mod tests {
     #[tokio::test]
     async fn builds_plain_message() {
         let gpg = Gpg::new("gpg");
-        let sender = Sender { from: Address { name: Some("Me".into()), email: "me@x.org".into() }, pgp_key: None };
+        let sender = Sender {
+            from: Address { name: Some("Me".into()), email: "me@x.org".into() },
+            pgp_key: None,
+            encrypt_subject: true,
+        };
         let d = Draft {
             to: "a@x.org".into(),
             bcc: "secret@x.org".into(),
