@@ -1,10 +1,12 @@
-//! IMAP4rev1 backend for Tern, on top of `async-imap`.
+//! IMAP4rev1 backend for Tern, on top of `async-imap`, and a ManageSieve
+//! client ([`sieve`]).
 //!
 //! The session connects lazily and reconnects after connection errors, so the
 //! sync engine and the offline queue can simply retry. All mailbox names
 //! crossing this API are UTF-8; modified UTF-7 is only used on the wire.
 
 mod conn;
+pub mod sieve;
 pub mod utf7;
 
 use std::collections::HashMap;

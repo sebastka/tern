@@ -115,6 +115,7 @@ pub struct UiConfig {
     /// Show message lists threaded (JWZ) instead of flat.
     pub threaded: bool,
     pub layout: WindowLayout,
+    pub menu: MenuStyle,
     /// Darken HTML mail when the desktop uses a dark theme.
     pub dark_html: bool,
     pub message_list: MessageListConfig,
@@ -131,12 +132,23 @@ pub enum WindowLayout {
     Wide,
 }
 
+/// Where the menus are.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MenuStyle {
+    #[default]
+    Bar,
+    /// Behind one button in the toolbar.
+    Button,
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             prefer_plain_text: false,
             threaded: true,
             layout: WindowLayout::Classic,
+            menu: MenuStyle::Bar,
             dark_html: false,
             message_list: MessageListConfig::default(),
         }
@@ -157,6 +169,19 @@ pub struct MessageListConfig {
     /// Section headers ("Today", "Yesterday", "Last week", months) when
     /// sorted by date.
     pub group_by_date: bool,
+    pub style: ListStyle,
+}
+
+/// How a message looks in the list.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ListStyle {
+    /// One line with columns.
+    #[default]
+    Table,
+    /// Two lines: sender and date, then subject and the beginning of the
+    /// text. `columns` has no effect.
+    Cards,
 }
 
 impl Default for MessageListConfig {
@@ -172,6 +197,7 @@ impl Default for MessageListConfig {
             sort_by: ListField::Date,
             sort_order: SortOrder::Desc,
             group_by_date: true,
+            style: ListStyle::Table,
         }
     }
 }
@@ -279,6 +305,8 @@ pub struct AccountConfig {
     pub display_name: Option<String>,
     pub imap: ImapConfig,
     pub smtp: SmtpConfig,
+    /// Filters on the server; without it, Tern doesn't offer them.
+    pub sieve: Option<SieveConfig>,
     /// Sign in through the browser instead of with a password.
     pub oauth2: Option<OAuth2Config>,
     pub pgp: Option<PgpConfig>,
@@ -343,6 +371,31 @@ impl SmtpConfig {
             TlsMode::Implicit => 465,
             TlsMode::Starttls | TlsMode::InsecurePlaintext => 587,
         })
+    }
+}
+
+/// `[sieve]` in an account file: the server's ManageSieve service. What isn't
+/// set is taken from `[imap]`, so an empty table is usually enough.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SieveConfig {
+    pub host: Option<String>,
+    /// Default: 4190.
+    pub port: Option<u16>,
+    /// Default: `starttls`, the only kind in the standard. A test server
+    /// without TLS must be marked here, too.
+    pub tls: Option<TlsMode>,
+    pub username: Option<String>,
+    pub password: Option<PasswordSource>,
+}
+
+impl SieveConfig {
+    pub fn effective_port(&self) -> u16 {
+        self.port.unwrap_or(4190)
+    }
+
+    pub fn effective_tls(&self) -> TlsMode {
+        self.tls.unwrap_or(TlsMode::Starttls)
     }
 }
 

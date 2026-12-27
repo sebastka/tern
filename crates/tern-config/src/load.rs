@@ -449,6 +449,21 @@ fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &
             None => {}
         }
     }
+    if let Some(s) = &c.sieve {
+        let host = s.host.as_ref().unwrap_or(&c.imap.host);
+        if host.trim().is_empty() {
+            push("sieve.host must not be empty".into());
+        }
+        if s.username.as_deref() == Some("") {
+            push("sieve.username must not be empty".into());
+        }
+        if s.effective_tls() == TlsMode::InsecurePlaintext && !is_loopback(host) {
+            push("sieve.tls = \"insecure-plaintext\" is only allowed for localhost".into());
+        }
+        if let Some(pw) = &s.password {
+            validate_secret("sieve.password", pw, &mut push);
+        }
+    }
     if let Some(o) = &c.oauth2 {
         validate_oauth2(o, &mut push);
         if c.imap.password.is_some() || c.smtp.password.is_some() {
@@ -709,6 +724,32 @@ encrypt_when_possible = true
             write(t.path(), "tern.toml", &format!("[ui.message_list]\n{bad}\n"));
             assert!(load_global(t.path()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn list_and_menu_style() {
+        let t = tempfile::tempdir().unwrap();
+        let ui = load_global(t.path()).unwrap().ui;
+        assert_eq!((ui.message_list.style, ui.menu), (ListStyle::Table, MenuStyle::Bar));
+        write(t.path(), "tern.toml", "[ui]\nmenu = \"button\"\n[ui.message_list]\nstyle = \"cards\"\n");
+        let ui = load_global(t.path()).unwrap().ui;
+        assert_eq!((ui.message_list.style, ui.menu), (ListStyle::Cards, MenuStyle::Button));
+    }
+
+    #[test]
+    fn sieve() {
+        let load = |sieve: &str| {
+            let t = tempfile::tempdir().unwrap();
+            write(t.path(), "profiles/p/accounts/a.toml", &format!("{ACCOUNT}\n{sieve}"));
+            load_profile(t.path(), "p").map(|p| p.accounts[0].config.sieve.clone()).map_err(|e| e.to_string())
+        };
+        assert_eq!(load("").unwrap(), None);
+        let s = load("[sieve]\n").unwrap().unwrap();
+        assert_eq!((s.effective_port(), s.effective_tls()), (4190, TlsMode::Starttls));
+        assert!(load("[sieve]\ntls = \"insecure-plaintext\"\n").unwrap_err().contains("only allowed for localhost"));
+        assert!(load("[sieve]\nhost = \"::1\"\ntls = \"insecure-plaintext\"\n").is_ok());
+        assert!(load("[sieve]\npassword = \"secret\"\n").is_err());
+        assert!(load("[sieve]\npassword = {}\n").unwrap_err().contains("sieve.password"));
     }
 
     #[test]

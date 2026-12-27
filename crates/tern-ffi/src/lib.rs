@@ -34,6 +34,7 @@ mod ffi {
         encrypt_when_possible: bool,
         has_pgp_key: bool,
         can_archive: bool,
+        has_sieve: bool,
         compose_format: BodyFormat,
     }
 
@@ -65,6 +66,7 @@ mod ffi {
         forwarded: bool,
         has_attachments: bool,
         encrypted: bool,
+        snippet: String,
         size: u32,
         draft: bool,
         /// Only when the list covers all folders.
@@ -146,6 +148,61 @@ mod ffi {
         columns: Vec<ListColumn>,
         sort_by: ListColumn,
         descending: bool,
+        cards: bool,
+    }
+
+    #[repr(u8)]
+    enum SieveActionKind {
+        List,
+        Open,
+        Check,
+        Save,
+        /// An empty name runs no script.
+        Activate,
+        Delete,
+    }
+
+    /// See `tern_app::SieveAction`.
+    struct SieveAction {
+        kind: SieveActionKind,
+        name: String,
+        script: String,
+        /// A new script, so `original` means nothing.
+        is_new: bool,
+        original: String,
+        overwrite: bool,
+    }
+
+    #[repr(u8)]
+    enum SieveOutcome {
+        Done,
+        Refused,
+        Conflict,
+        Failed,
+    }
+
+    struct SieveScript {
+        name: String,
+        active: bool,
+    }
+
+    /// See `tern_app::SieveReply`.
+    struct SieveReply {
+        request: u64,
+        outcome: SieveOutcome,
+        message: String,
+        line: u32,
+        scripts: Vec<SieveScript>,
+        script: String,
+        extensions: Vec<String>,
+    }
+
+    /// See `tern_app::ExportOptions`; empty means not given.
+    struct ExportOptions {
+        profile: String,
+        accounts: Vec<String>,
+        maildir: bool,
+        target: String,
     }
 
     #[repr(u8)]
@@ -270,6 +327,8 @@ mod ffi {
         type App;
 
         fn startup_settings() -> StartupSettings;
+        /// `tern export`: prints progress and errors, returns the exit code.
+        fn export_mail(options: &ExportOptions) -> i32;
 
         fn app_new(sink: UniquePtr<EventSink>) -> Box<App>;
 
@@ -286,7 +345,10 @@ mod ffi {
         fn threaded_by_default(self: &App) -> bool;
         fn list_layout(self: &App) -> ListLayout;
         fn wide_layout(self: &App) -> bool;
+        fn menu_button(self: &App) -> bool;
         fn dark_html(self: &App) -> bool;
+        /// 1 (Monday) to 7 (Sunday).
+        fn set_week_start(self: &App, day: u8);
 
         fn folder_tree(self: &App) -> Vec<FolderNode>;
         fn open_list(
@@ -319,6 +381,8 @@ mod ffi {
         fn sync_now(self: &App);
         /// The address for the browser arrives through `open_url`.
         fn sign_in(self: &App, account: &str);
+        /// The result arrives through `sieve_reply` with this request id.
+        fn sieve(self: &App, account: &str, action: SieveAction) -> u64;
 
         fn prepare_reply(self: &App, key: &MessageKey, mode: ReplyMode);
         fn new_draft(self: &App, account: &str) -> Draft;
@@ -340,6 +404,7 @@ mod ffi {
 
         fn folder_tree_changed(self: &EventSink);
         fn list_changed(self: &EventSink, count: u32);
+        fn rows_changed(self: &EventSink);
         fn message_loaded(self: &EventSink, view: MessageView);
         fn compose_ready(self: &EventSink, draft: Draft);
         fn account_status(self: &EventSink, account: String, state: u8, text: String);
@@ -348,6 +413,7 @@ mod ffi {
         fn draft_queued(self: &EventSink, request: u64, error: String);
         fn draft_saved(self: &EventSink, request: u64, error: String, message: MessageKey);
         fn send_result(self: &EventSink, ok: bool, text: String);
+        fn sieve_reply(self: &EventSink, reply: SieveReply);
         fn error(self: &EventSink, text: String);
         /// Open this address in the user's browser.
         fn open_url(self: &EventSink, url: String);
@@ -512,10 +578,29 @@ fn view_out(v: app::MessageView) -> MessageView {
     }
 }
 
+fn sieve_reply_out(r: app::SieveReply) -> SieveReply {
+    SieveReply {
+        request: r.request,
+        outcome: match r.outcome {
+            app::SieveOutcome::Done => SieveOutcome::Done,
+            app::SieveOutcome::Refused => SieveOutcome::Refused,
+            app::SieveOutcome::Conflict => SieveOutcome::Conflict,
+            app::SieveOutcome::Failed => SieveOutcome::Failed,
+        },
+        message: r.message,
+        line: r.line,
+        scripts: r.scripts.into_iter().map(|s| SieveScript { name: s.name, active: s.active }).collect(),
+        script: r.script,
+        extensions: r.extensions,
+    }
+}
+
 fn deliver(sink: &EventSink, e: app::Event) {
     match e {
         app::Event::FolderTreeChanged => sink.folder_tree_changed(),
         app::Event::ListChanged { count } => sink.list_changed(count),
+        app::Event::RowsChanged => sink.rows_changed(),
+        app::Event::SieveReply(r) => sink.sieve_reply(sieve_reply_out(r)),
         app::Event::MessageLoaded(v) => sink.message_loaded(view_out(v)),
         app::Event::ComposeReady(d) => sink.compose_ready(draft_out(d)),
         app::Event::AccountStatus { account, state, text } => {
@@ -549,6 +634,27 @@ fn deliver(sink: &EventSink, e: app::Event) {
 fn startup_settings() -> StartupSettings {
     let s = app::startup_settings();
     StartupSettings { spare_renderer: s.spare_renderer }
+}
+
+fn export_mail(o: &ExportOptions) -> i32 {
+    let options = app::ExportOptions {
+        profile: Some(o.profile.clone()).filter(|p| !p.is_empty()),
+        accounts: o.accounts.clone(),
+        format: if o.maildir { app::ExportFormat::Maildir } else { app::ExportFormat::Mbox },
+    };
+    match app::export_mail(&options, std::path::Path::new(&o.target), |line| eprintln!("{line}")) {
+        Ok(r) => {
+            eprintln!("Exported {} messages in {} folders to {}", r.messages, r.folders, o.target);
+            if r.missing > 0 {
+                eprintln!("{} messages are missing: Tern hasn't downloaded them yet", r.missing);
+            }
+            i32::from(r.missing > 0)
+        }
+        Err(e) => {
+            eprintln!("tern export: {e}");
+            2
+        }
+    }
 }
 
 fn app_new(sink: cxx::UniquePtr<EventSink>) -> Box<App> {
@@ -613,6 +719,7 @@ impl App {
                 encrypt_when_possible: a.encrypt_when_possible,
                 has_pgp_key: a.has_pgp_key,
                 can_archive: a.can_archive,
+                has_sieve: a.has_sieve,
                 compose_format: format_out(a.compose_format),
             })
             .collect()
@@ -628,6 +735,14 @@ impl App {
 
     fn wide_layout(&self) -> bool {
         self.0.wide_layout()
+    }
+
+    fn menu_button(&self) -> bool {
+        self.0.menu_button()
+    }
+
+    fn set_week_start(&self, day: u8) {
+        self.0.set_week_start(day);
     }
 
     fn dark_html(&self) -> bool {
@@ -650,6 +765,7 @@ impl App {
             columns: l.columns.into_iter().map(column).collect(),
             sort_by: column(l.sort_by),
             descending: l.descending,
+            cards: l.cards,
         }
     }
 
@@ -731,6 +847,7 @@ impl App {
                 forwarded: r.forwarded,
                 has_attachments: r.has_attachments,
                 encrypted: r.encrypted,
+                snippet: r.snippet,
                 size: r.size,
                 draft: r.draft,
                 folder: r.folder,
@@ -818,6 +935,23 @@ impl App {
 
     fn sign_in(&self, account: &str) {
         self.0.sign_in(account);
+    }
+
+    fn sieve(&self, account: &str, a: SieveAction) -> u64 {
+        let action = match a.kind {
+            SieveActionKind::Open => app::SieveAction::Open { name: a.name },
+            SieveActionKind::Check => app::SieveAction::Check { script: a.script },
+            SieveActionKind::Save => app::SieveAction::Save {
+                name: a.name,
+                script: a.script,
+                original: (!a.is_new).then_some(a.original),
+                overwrite: a.overwrite,
+            },
+            SieveActionKind::Activate => app::SieveAction::Activate { name: Some(a.name).filter(|n| !n.is_empty()) },
+            SieveActionKind::Delete => app::SieveAction::Delete { name: a.name },
+            _ => app::SieveAction::List,
+        };
+        self.0.sieve(account, action)
     }
 
     fn prepare_reply(&self, key: &MessageKey, mode: ReplyMode) {

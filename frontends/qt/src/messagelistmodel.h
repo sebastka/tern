@@ -24,6 +24,8 @@ struct Row {
     bool forwarded = false;
     bool hasAttachments = false;
     bool encrypted = false;
+    // Beginning of the text, for cards.
+    QString snippet;
     quint32 size = 0;
     bool draft = false;
     // Set when the list covers all folders.
@@ -48,6 +50,8 @@ public:
     // Switch to a folder (empty account = no list).
     void open(const QString &account, qint64 folder, bool threaded, const QString &query, bool allFolders,
               bool showRecipients, ffi::ListFilter filter);
+    // The core has new details for the same rows.
+    void refreshRows();
     // The core reports the list changed: reset, keeping no stale rows.
     void reload(quint32 count);
 
@@ -70,6 +74,10 @@ public:
     QStringList mimeTypes() const override;
     QMimeData *mimeData(const QModelIndexList &indexes) const override;
     Qt::DropActions supportedDragActions() const override;
+
+    // For the card delegate; the table uses data().
+    QString correspondent(const Row &r) const { return m_showRecipients ? r.to : r.from; }
+    QString dateText(const Row &r) const;
 
     static QList<Key> keysFromMime(const QMimeData *data);
 

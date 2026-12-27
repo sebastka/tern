@@ -272,3 +272,73 @@ fn search_text_and_folders() {
     env.app.mark_read(&env.app.list_rows(0, 3).iter().map(|r| r.key.clone()).collect::<Vec<_>>(), true);
     assert_eq!(env.app.next_unread(None, true), None);
 }
+
+fn sieve(env: &Env, action: SieveAction) -> SieveReply {
+    let wanted = env.app.sieve("local", action);
+    let e = wait_for(&env.rx, "Sieve reply", |e| matches!(e, Event::SieveReply(r) if r.request == wanted));
+    let Event::SieveReply(r) = e else { unreachable!() };
+    r
+}
+
+#[test]
+fn filters_on_the_server() {
+    let Some((env, _)) = setup("filters") else { return };
+    let Ok(addr) = std::env::var("TERN_TEST_SIEVE") else { return };
+    let port = addr.rsplit_once(':').unwrap().1;
+    let file = tern_config::Dirs::rooted(env._root.path()).config.join("profiles/test/accounts/local.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{config}[sieve]\nport = {port}\ntls = \"insecure-plaintext\"\n")).unwrap();
+    env.app.open_profile("test").unwrap();
+    assert!(env.app.accounts()[0].has_sieve);
+
+    let r = sieve(&env, SieveAction::List);
+    assert_eq!((r.outcome, r.scripts.len()), (SieveOutcome::Done, 0), "{}", r.message);
+    assert!(r.extensions.iter().any(|e| e == "vacation"));
+
+    let save = |script: &str, original: Option<&str>, overwrite| {
+        let original = original.map(str::to_owned);
+        sieve(&env, SieveAction::Save { name: "main".into(), script: script.into(), original, overwrite })
+    };
+    let r = save("keep;\nnonsense;\n", None, false);
+    assert_eq!((r.outcome, r.line, r.scripts.len()), (SieveOutcome::Refused, 2, 0), "{}", r.message);
+    assert_eq!(save("keep;\n", None, false).outcome, SieveOutcome::Done);
+    assert_eq!(save("keep;\n", None, false).outcome, SieveOutcome::Done, "the same text again");
+    assert_eq!(save("stop;\n", None, false).outcome, SieveOutcome::Conflict, "the name is taken");
+    assert_eq!(save("stop;\n", Some("discard;\n"), false).outcome, SieveOutcome::Conflict, "changed meanwhile");
+    assert_eq!(save("stop;\n", Some("keep;\n"), false).outcome, SieveOutcome::Done);
+    assert_eq!(save("keep;\n", None, true).outcome, SieveOutcome::Done);
+    assert_eq!(sieve(&env, SieveAction::Open { name: "main".into() }).script, "keep;\n");
+
+    let r = sieve(&env, SieveAction::Activate { name: Some("main".into()) });
+    assert_eq!(r.scripts, [SieveScript { name: "main".into(), active: true }]);
+    assert_eq!(sieve(&env, SieveAction::Delete { name: "main".into() }).outcome, SieveOutcome::Refused);
+    assert!(!sieve(&env, SieveAction::Activate { name: None }).scripts[0].active);
+    assert!(sieve(&env, SieveAction::Delete { name: "main".into() }).scripts.is_empty());
+    assert_eq!(sieve(&env, SieveAction::Open { name: "main".into() }).outcome, SieveOutcome::Refused);
+}
+
+#[test]
+fn cards_show_the_beginning_of_the_text() {
+    let Some((env, settings)) = setup("cards") else { return };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut b = ImapBackend::new(settings.clone());
+        for (subject, body) in [("Clear", "Hello   there"), ("Secret", "-----BEGIN PGP MESSAGE-----\r\nx")] {
+            let msg = format!("From: ann@example.org\r\nSubject: {subject}\r\n\r\n{body}\r\n");
+            b.append("INBOX", Flags::empty(), msg.as_bytes()).await.unwrap();
+        }
+    });
+    env.app.open_profile("test").unwrap();
+    wait_for(&env.rx, "account online", |e| matches!(e, Event::AccountStatus { state: AccountState::Online, .. }));
+    let folder = env.app.folder_tree().into_iter().find(|n| n.role == "inbox").unwrap().folder;
+    let inbox = FolderKey { account: "local".into(), folder };
+    assert_eq!(env.app.open_list(inbox, false, "", false, Default::default()), 2);
+    assert!(env.app.list_rows(0, 9).iter().all(|r| r.snippet.is_empty()), "only for cards");
+
+    // Switched on while Tern runs.
+    let config = tern_config::Dirs::rooted(env._root.path()).config;
+    std::fs::write(config.join("tern.toml"), "[ui.message_list]\nstyle = \"cards\"\n").unwrap();
+    wait_for(&env.rx, "snippets", |e| matches!(e, Event::RowsChanged));
+    let rows = env.app.list_rows(0, 9);
+    let snippet = |s: &str| rows.iter().find(|r| r.subject == s).unwrap().snippet.clone();
+    assert_eq!((snippet("Clear").as_str(), snippet("Secret").as_str()), ("Hello there", ""));
+}

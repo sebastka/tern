@@ -12,6 +12,7 @@ mod cache;
 pub mod compose;
 mod dbus;
 pub mod drafts;
+mod export;
 pub mod format;
 mod groups;
 mod hub;
@@ -20,6 +21,8 @@ mod notify;
 mod oauth;
 pub mod render;
 mod search;
+mod sieve;
+mod snippet;
 mod sort;
 mod source;
 mod time;
@@ -27,6 +30,7 @@ mod tree;
 pub mod types;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
 
@@ -38,9 +42,11 @@ use tern_pgp::Gpg;
 use tracing::{info, warn};
 
 use crate::account::{AccountRt, Request};
+pub use crate::export::{ExportOptions, export_mail};
 use crate::hub::Hub;
 use crate::render::{RenderOptions, Rendered};
 pub use crate::types::*;
+pub use tern_core::export::{ExportFormat, ExportReport};
 
 pub const URL_SCHEME: &str = "tern-msg";
 
@@ -125,6 +131,8 @@ struct Inner {
     global: RwLock<GlobalConfig>,
     profile: Mutex<Option<ProfileState>>,
     list: Mutex<ListState>,
+    /// Days from Monday to the first day of the week.
+    week_start: AtomicU8,
     /// Rendered messages, bounded by `[memory] message_cache_mb`. Decrypted
     /// content stays here (memory only).
     cache: Mutex<cache::RenderCache>,
@@ -204,6 +212,7 @@ impl App {
             hub: Arc::new(Hub::new(Arc::new(sink))),
             rt: runtime.handle().clone(),
             list: Mutex::new(ListState { threaded: global.ui.threaded, ..Default::default() }),
+            week_start: AtomicU8::new(0),
             global: RwLock::new(global),
             profile: Mutex::new(None),
             cache: Mutex::new(cache::RenderCache::default()),
@@ -378,10 +387,17 @@ impl App {
                     encrypt_when_possible: pgp.is_some_and(|p| p.encrypt_when_possible),
                     has_pgp_key: pgp.is_some(),
                     can_archive: a.archive(&profile.config).is_some(),
+                    has_sieve: a.config.sieve.is_some(),
                     compose_format: a.compose_format(&profile.config, &self.inner.global_config()).into(),
                 }
             })
             .collect()
+    }
+
+    /// The first day of the week where the user lives, for date sections: 1
+    /// (Monday, the default) to 7 (Sunday). Only frontends know the locale.
+    pub fn set_week_start(&self, day: u8) {
+        self.inner.week_start.store(day.clamp(1, 7) - 1, Ordering::Relaxed);
     }
 
     /// UI preferences from `tern.toml`.
@@ -398,6 +414,11 @@ impl App {
         self.inner.global_config().ui.layout == tern_config::WindowLayout::Wide
     }
 
+    /// `[ui] menu`: the menus behind a button instead of in a menu bar.
+    pub fn menu_button(&self) -> bool {
+        self.inner.global_config().ui.menu == tern_config::MenuStyle::Button
+    }
+
     /// `[ui] dark_html`: darken HTML mail while the desktop is dark.
     pub fn dark_html(&self) -> bool {
         self.inner.global_config().ui.dark_html
@@ -412,6 +433,7 @@ impl App {
             columns: l.columns.iter().map(|&c| c.into()).collect(),
             sort_by: l.sort_by.into(),
             descending: l.sort_order == tern_config::SortOrder::Desc,
+            cards: l.style == tern_config::ListStyle::Cards,
         }
     }
 
@@ -475,6 +497,7 @@ impl App {
         };
         let Some(acc) = self.inner.account(&account) else { return Vec::new() };
         let folders = acc.store.folder_names().unwrap_or_default();
+        let cards = self.inner.global_config().ui.message_list.style == tern_config::ListStyle::Cards;
         let decrypted = lock(&self.inner.subjects);
         window
             .iter()
@@ -496,6 +519,12 @@ impl App {
                     forwarded: m.flags.contains(Flags::FORWARDED),
                     has_attachments: e.has_attachments,
                     encrypted: e.encrypted,
+                    snippet: m
+                        .blob
+                        .as_deref()
+                        .filter(|_| cards)
+                        .and_then(|b| acc.store.snippet(b).ok().flatten())
+                        .unwrap_or_default(),
                     size: m.size,
                     draft: role == Some(tern_core::FolderRole::Drafts),
                     folder: if everywhere { folder } else { String::new() },
@@ -661,6 +690,26 @@ impl App {
                 Err(e) => result_hub.error(format!("{}: signing in failed: {e}", acc.config.config.name)),
             },
         );
+    }
+
+    /// Look at or change the filter scripts on the account's mail server. The
+    /// result arrives as `Event::SieveReply` with the returned request id.
+    pub fn sieve(&self, account: &str, action: SieveAction) -> u64 {
+        let request = next_number();
+        let acc = self.inner.account(account);
+        let hub = self.inner.hub.clone();
+        self.inner.rt.spawn(async move {
+            let reply = match acc {
+                Some(acc) => sieve::run(&acc, action).await,
+                None => SieveReply {
+                    outcome: SieveOutcome::Failed,
+                    message: "the account is not running".into(),
+                    ..Default::default()
+                },
+            };
+            hub.emit(Event::SieveReply(SieveReply { request, ..reply }));
+        });
+        request
     }
 
     // -------------------------------------------------------------- compose
@@ -940,6 +989,7 @@ impl Inner {
         for acc in accounts {
             let sent = profile.account(&acc.id).and_then(|a| a.sent_folder(&profile.config, &global));
             *lock(&acc.sent_folder) = sent.map(str::to_owned);
+            acc.use_snippets(global.ui.message_list.style == tern_config::ListStyle::Cards);
         }
     }
 
@@ -1093,7 +1143,7 @@ impl Inner {
         }
         l.groups = if group_by_date && field == tern_config::ListField::Date {
             let dates = acc.store.dates(scope).unwrap_or_default();
-            groups::date_groups(&l.rows, &dates, threaded, time::today())
+            groups::date_groups(&l.rows, &dates, threaded, time::today(), self.week_start.load(Ordering::Relaxed))
         } else {
             Vec::new()
         };
@@ -1781,6 +1831,11 @@ async fn ticker(weak: Weak<Inner>) {
         };
         if let Some(count) = changed_count {
             inner.hub.emit(Event::ListChanged { count });
+        }
+        if changed_count.is_none()
+            && lock(&inner.list).folder.as_ref().is_some_and(|f| dirty.snippets.contains(&f.account))
+        {
+            inner.hub.emit(Event::RowsChanged);
         }
         for ((account, folder), (done, total)) in dirty.progress {
             inner.hub.emit(Event::Progress { account, folder, done, total });

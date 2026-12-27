@@ -21,7 +21,7 @@ the implementation deliberately does less than the architecture describes
 - **Test servers**: `testenv/compose.yaml` runs Dovecot 2.4 (IMAP, with
   every extension we use) and Mailpit (SMTP sink) on loopback. Integration
   tests are skipped unless `TERN_TEST_IMAP` / `TERN_TEST_SMTP` /
-  `TERN_TEST_MAILPIT_API` are set, so `cargo test` works anywhere.
+  `TERN_TEST_SIEVE` / `TERN_TEST_MAILPIT_API` are set, so `cargo test` works anywhere.
 
 - **GitHub (public repo, `sebastka/tern`):**
   - **CI** (`ci.yaml`) on every push to master and every PR:
@@ -149,7 +149,7 @@ the implementation deliberately does less than the architecture describes
 - **Membership check:** if UIDVALIDITY, EXISTS and UIDNEXT are all
   unchanged, nothing was added or expunged and the UID listing is skipped.
   Otherwise `UID SEARCH ALL` is diffed against the local UIDs.
-- **QRESYNC is not used yet:** flags use CONDSTORE `CHANGEDSINCE`, and
+- **QRESYNC is not used,** and not planned: flags use CONDSTORE `CHANGEDSINCE`, and
   expunges use the UID diff above. QRESYNC (`VANISHED`) would save the
   diff on very large folders; `async-imap` has no support for it.
 - **`LIST-STATUS`:** the folder list brings UIDVALIDITY, UIDNEXT, MESSAGES and HIGHESTMODSEQ of every folder. If they all equal the local state, the folder isn't selected. Without `CONDSTORE` every folder is still selected, because flag changes wouldn't show. async-imap has no API for it; the answers are read with its lower-level functions.
@@ -205,6 +205,11 @@ the implementation deliberately does less than the architecture describes
 - **One IDLE connection per watched folder** (INBOX plus
   `sync.idle_folders`), separate from the "work" connection. IDLE only wakes
   the worker and is restarted every 25 minutes.
+
+- **ManageSieve (`sieve.rs`)** lives here because it shares the transport and the credentials, not because it is IMAP. It is written by hand: the protocol is small.
+  - Data the server sent before the TLS handshake ends the connection: it could come from an attacker.
+  - Scripts and SASL answers are sent as literals. Quoted strings end at 1024 bytes, and access tokens can be longer.
+  - A script that isn't UTF-8 can't be opened, because saving it would damage it.
 
 ## Sending (`tern-smtp`)
 
@@ -306,7 +311,7 @@ the implementation deliberately does less than the architecture describes
   `fr.karlsen.Tern.p_<profile>` with a `Raise(activation_token)` method on
   `/fr/karlsen/Tern` (interface `fr.karlsen.Tern1`). The XDG activation
   token is passed along so the Wayland compositor lets the window take focus.
-  The `fr.karlsen` prefix is a placeholder until the final name is chosen.
+  `fr.karlsen.Tern` is the final id; renaming it would break default-application settings, taskbar pins and running instances.
 - **Logs:** daily rotated files in `$XDG_STATE_HOME/tern/logs/`, 7 kept.
   `TERN_LOG` sets the filter and `TERN_LOG_STDERR=1` mirrors to stderr. The
   last used profile is stored in `$XDG_STATE_HOME/tern/last_profile`.
@@ -322,6 +327,16 @@ the implementation deliberately does less than the architecture describes
 - **Account unread badge:** the sum over the account's folders, without Drafts, Sent, Trash and Junk (nothing there waits to be read) and without `\All` and `\Flagged` (they show messages of other folders again).
 - **Postponed:** tantivy body index (§13), server-side SEARCH fallback,
   `mailto:` handling from other applications.
+
+- **Server filters (`sieve.rs`):** every action opens a connection of its own, since the editor may stay open for hours. ManageSieve has no versions, so before saving, the script on the server is compared with the one that was opened; if it differs, the user decides.
+- **Passwords** are kept per source for as long as they work, so IMAP, SMTP and Sieve with the same `password.command` ask once. A refused login forgets them.
+- **Snippets for cards (`snippet.rs`):** the first 200 characters, in a `snippets` table of the store, by blob. Only built while cards are on, newest first. The table is no change of the schema version: older versions ignore it, and it can be built again. Encrypted mail gets no snippet, not even after it was opened. New snippets arrive as `RowsChanged`, which repaints the rows without resetting the list.
+- **Week start:** only the frontend knows the locale and passes the day on (`set_week_start`). Qt takes it from `LC_TIME`: with `LANG=en_US` and `LC_TIME=fr_FR`, the week starts on Monday.
+- **Export (`tern-core::export`)** reads the store and nothing else, so it works without a configuration, and next to a running Tern (SQLite in WAL mode, one read transaction per account).
+  - The target must be empty: merging into an earlier export would keep deleted messages and duplicate moved ones.
+  - Nested directories instead of Maildir++ (`.Lists.rust`): folder names may contain dots.
+  - mboxrd, the variant whose `>From ` quoting can be undone exactly. `Status`, `X-Status` and `X-Keywords` carry the flags; fields of these names already in the message are dropped, and so is `Content-Length`.
+  - Files are only readable by the user, and Maildir files get the message's date.
 
 ## Drafts (`tern-app::drafts`)
 
@@ -451,6 +466,9 @@ the implementation deliberately does less than the architecture describes
   has focus, so typing in the search field isn't hijacked. The reading keys (Space, N, P) work in the message too.
 - **Wide layout** turns the splitter between list and message. Splitter position and column widths are stored separately for each layout.
 - **Dark HTML mail** uses Chromium's own darkening (`ForceDarkMode`), off by default because it changes the sender's colors. It leaves alone pages that support dark colors, such as Tern's plain-text view.
+- **Cards** are a delegate on the same model with a single column. All rows have the same height, section headers too: otherwise the view would have to measure every row of a large folder.
+- **Toolbar:** text only on New Message, Edit Draft and Reply. The others have a low priority (`QAction::LowPriority`), which Qt shows as icon only, or as text if the theme lacks the icon.
+- **Menu button:** a hidden menu bar doesn't deliver shortcuts, so the window has the menus' actions too. Single-key shortcuts are left out, because they must only work in the list.
 - **`mailto:` links from other applications:** the desktop file registers Tern as a handler (`tern <url>`). A running Tern gets the link through the D-Bus method `Compose(url, activation_token)`, next to `Raise`. If Tern would ask for a profile, any running one is used. Only `to`, `cc`, `bcc`, `subject` and `body` are read: a web page must not be able to attach files.
 
 ## Verification so far

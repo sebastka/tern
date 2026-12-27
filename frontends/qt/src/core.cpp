@@ -26,6 +26,10 @@ public:
     {
         post([count](EventBridge *b) { Q_EMIT b->listChanged(count); });
     }
+    void rows_changed() const override
+    {
+        post([](EventBridge *b) { Q_EMIT b->rowsChanged(); });
+    }
     void message_loaded(ffi::MessageView view) const override
     {
         auto v = std::make_shared<ffi::MessageView>(std::move(view));
@@ -61,6 +65,11 @@ public:
     void send_result(bool ok, rust::String text) const override
     {
         post([ok, t = qs(text)](EventBridge *b) { Q_EMIT b->sendResult(ok, t); });
+    }
+    void sieve_reply(ffi::SieveReply reply) const override
+    {
+        auto r = std::make_shared<ffi::SieveReply>(std::move(reply));
+        post([r](EventBridge *b) { Q_EMIT b->sieveReply(r); });
     }
     void error(rust::String text) const override
     {

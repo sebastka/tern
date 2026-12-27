@@ -21,6 +21,22 @@ private:
     int m_countRole;
 };
 
+class MessageListModel;
+
+// Message list in card style: sender and date, below them the subject and the
+// beginning of the text. Expects a model with one column.
+class CardDelegate : public QStyledItemDelegate {
+    Q_OBJECT
+public:
+    CardDelegate(const MessageListModel *model, QObject *parent = nullptr);
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override;
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override;
+
+private:
+    const MessageListModel *m_model;
+};
+
 // A small filled dot in the accent color (unread marker), or a transparent
 // icon of the same size, so read and unread rows keep their text aligned.
 QIcon unreadDot(const QPalette &palette, bool unread);
