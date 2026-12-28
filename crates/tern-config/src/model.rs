@@ -321,8 +321,11 @@ pub struct AccountConfig {
     pub name: String,
     pub email: String,
     pub display_name: Option<String>,
-    pub imap: ImapConfig,
-    pub smtp: SmtpConfig,
+    /// Either this and `smtp`, or `jmap`.
+    pub imap: Option<ImapConfig>,
+    /// With `[jmap]`, only needed if mail is to be sent another way.
+    pub smtp: Option<SmtpConfig>,
+    pub jmap: Option<JmapConfig>,
     /// Filters on the server; without it, Tern doesn't offer them.
     pub sieve: Option<SieveConfig>,
     /// Sign in through the browser instead of with a password.
@@ -344,6 +347,32 @@ pub struct AccountConfig {
     pub compose: ComposeConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
+}
+
+impl AccountConfig {
+    /// The user name for reading mail.
+    pub fn login_name(&self) -> &str {
+        match (&self.imap, &self.jmap) {
+            (Some(i), _) => &i.username,
+            (None, Some(j)) => j.username.as_deref().unwrap_or(&self.email),
+            (None, None) => &self.email,
+        }
+    }
+}
+
+/// `[jmap]` in an account file: reads and sends mail over HTTPS.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct JmapConfig {
+    /// The server (`https://mail.example.org`), or its JMAP session address if
+    /// it isn't at the standard `/.well-known/jmap`.
+    pub url: String,
+    /// Default: the account's `email`.
+    pub username: Option<String>,
+    /// Without it and `token`, `[oauth2]` is used.
+    pub password: Option<PasswordSource>,
+    /// An API token instead of a password (e.g. Fastmail).
+    pub token: Option<PasswordSource>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -395,7 +424,8 @@ impl SmtpConfig {
 }
 
 /// `[sieve]` in an account file: the server's ManageSieve service. What isn't
-/// set is taken from `[imap]`, so an empty table is usually enough.
+/// set is taken from `[imap]`, so an empty table is usually enough; with
+/// `[jmap]`, `host` is needed.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct SieveConfig {

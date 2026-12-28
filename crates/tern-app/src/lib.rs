@@ -1843,7 +1843,8 @@ impl Inner {
             attempts: 0,
             last_error: None,
             failed: false,
-            save_to_sent: acc.config.config.smtp.save_to_sent,
+            // A JMAP server files the copy itself.
+            save_to_sent: acc.config.config.smtp.as_ref().is_some_and(|s| s.save_to_sent),
             reply_to_message: draft.reply_to_message.as_ref().filter(|k| k.account == acc.id).map(|k| k.id),
             // Encrypted without a key of our own: nobody here can open it.
             draft_state: if draft.encrypt && key.is_none() { String::new() } else { drafts::state_of(&draft) },

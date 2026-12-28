@@ -28,6 +28,7 @@ tantivy.workspace = true
 tern-config.workspace = true
 tern-core.workspace = true
 tern-imap.workspace = true
+tern-jmap.workspace = true
 tern-pgp.workspace = true
 tern-smtp.workspace = true
 thiserror.workspace = true

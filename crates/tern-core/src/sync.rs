@@ -67,9 +67,12 @@ impl SyncContext<'_> {
     /// far as the server sent it along.
     pub async fn sync_folder_list(&self, backend: &mut dyn MailBackend) -> Result<HashMap<String, FolderStatus>> {
         let mut remote = backend.list_folders().await?;
+        // Guess only what the server doesn't tell: with a known Sent folder,
+        // "Old/Sent" is just a name.
+        let known: HashSet<FolderRole> = remote.iter().filter_map(|f| f.role).collect();
         for f in &mut remote {
             if f.role.is_none() {
-                f.role = FolderRole::guess_from_name(&f.name);
+                f.role = FolderRole::guess_from_name(&f.name).filter(|r| !known.contains(r));
             }
         }
         if self.store.sync_folder_list(&remote)? {

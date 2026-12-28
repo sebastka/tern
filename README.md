@@ -5,7 +5,7 @@
 > [!NOTE]
 > This project was created with [Anthropic Claude Opus 5.5](https://www.anthropic.com/claude).
 
-A desktop mail client that only speaks standard protocols (IMAP, SMTP, ManageSieve), keeps
+A desktop mail client that only speaks standard protocols (IMAP, SMTP, JMAP, ManageSieve), keeps
 a full offline copy of your mail, is configured through TOML files only, and
 uses the system `gpg` for OpenPGP and `gpgsm` for S/MIME. The core is Rust, the frontend C++/Qt 6 Widgets.
 
@@ -164,6 +164,37 @@ and no secret signing key when `sign_by_default = true`. Encrypted mail also
 goes to your own key, so you can read your sent copies.
 
 With `encrypt_subject`, the real subject of an encrypted message is inside the encrypted part (RFC 9788), and servers only see `[...]`. So does a recipient whose mail program doesn't know this; Thunderbird does. Sender, recipients and date stay readable: they are needed for delivery. Replies to encrypted mail always protect the subject, whatever the setting. When reading, the message list shows `[...]` until you open the message; the real subject is kept in memory only, so the search doesn't find it.
+
+### JMAP
+
+[JMAP](https://jmap.io/) is a newer protocol that replaces both IMAP and SMTP, offered for example by Fastmail and by servers running Stalwart or Cyrus. An account has either `[jmap]`, or `[imap]` and `[smtp]`:
+
+```toml
+name = "Example"
+email = "me@example.org"
+
+[jmap]
+url = "https://mail.example.org"    # the server, or its JMAP session address if it isn't at /.well-known/jmap
+username = "me@example.org"         # optional, defaults to `email`
+password.command = "pass show mail/example"
+```
+
+Some providers want an API token instead of the password. Fastmail does (*Settings → Privacy & Security → Manage API tokens*; allow mail and sending):
+
+```toml
+[jmap]
+url = "https://api.fastmail.com"
+token.command = "pass show mail/fastmail-token"
+```
+
+`[oauth2]` works as well, without `password` and `token`. Everything else is the same as with IMAP, except:
+
+- Changes in all folders arrive at once, over one connection. `idle_folders` has no effect.
+- Mail is sent through JMAP too, and the server files the copy in the Sent folder. If you add `[smtp]`, Tern sends through that instead.
+- A message can be in several folders. Deleting it for good in one leaves the others alone.
+- `[sieve]` needs a `host`, and with `token` also a `password`: the filters use another protocol.
+
+Switching an existing account from `[imap]` to `[jmap]` downloads its mail again. Let Tern finish syncing first: changes it hasn't sent to the server yet would be lost.
 
 ### S/MIME
 
@@ -490,7 +521,7 @@ with its default application; the arrow next to it offers *Save As*.
 `testenv/` has local mail servers in Docker:
 
 ```sh
-docker compose -f testenv/compose.yaml up -d   # Dovecot (IMAP, Sieve) + Mailpit (SMTP)
+docker compose -f testenv/compose.yaml up -d   # Dovecot (IMAP, Sieve), Stalwart (JMAP), Mailpit (SMTP)
 testenv/seed.py demo                           # fill a test mailbox
 testenv/demo.sh                                # run Tern against it, isolated XDG dirs
 ```
@@ -499,7 +530,7 @@ The integration tests use the same servers:
 
 ```sh
 TERN_TEST_IMAP=127.0.0.1:31143 TERN_TEST_SMTP=127.0.0.1:1025 \
-TERN_TEST_SIEVE=127.0.0.1:34190 TERN_TEST_MAILPIT_API=127.0.0.1:8025 cargo test --workspace
+TERN_TEST_JMAP=http://127.0.0.1:18080 TERN_TEST_SIEVE=127.0.0.1:34190 TERN_TEST_MAILPIT_API=127.0.0.1:8025 cargo test --workspace
 ```
 
 Without these variables, the server tests skip themselves.

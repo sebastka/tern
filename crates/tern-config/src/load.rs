@@ -443,10 +443,18 @@ fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &
     if !looks_like_address(&c.email) {
         push(format!("email {:?} is not a valid address", c.email));
     }
-    for (proto, host, tls, user, pw) in [
-        ("imap", &c.imap.host, c.imap.tls, &c.imap.username, &c.imap.password),
-        ("smtp", &c.smtp.host, c.smtp.tls, &c.smtp.username, &c.smtp.password),
-    ] {
+    match (&c.imap, &c.jmap) {
+        (None, None) => push("set [imap] and [smtp], or [jmap]".into()),
+        (Some(_), Some(_)) => push("set either [imap] or [jmap], not both".into()),
+        (Some(_), None) if c.smtp.is_none() => push("[smtp] is missing: [imap] can't send mail".into()),
+        _ => {}
+    }
+    if let Some(j) = &c.jmap {
+        validate_jmap(j, c.oauth2.is_some(), &mut push);
+    }
+    let imap = c.imap.as_ref().map(|i| ("imap", &i.host, i.tls, &i.username, &i.password));
+    let smtp = c.smtp.as_ref().map(|s| ("smtp", &s.host, s.tls, &s.username, &s.password));
+    for (proto, host, tls, user, pw) in imap.into_iter().chain(smtp) {
         if host.trim().is_empty() {
             push(format!("{proto}.host must not be empty"));
         }
@@ -465,9 +473,12 @@ fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &
         }
     }
     if let Some(s) = &c.sieve {
-        let host = s.host.as_ref().unwrap_or(&c.imap.host);
+        let host = s.host.as_deref().or(c.imap.as_ref().map(|i| i.host.as_str())).unwrap_or_default();
         if host.trim().is_empty() {
-            push("sieve.host must not be empty".into());
+            push("sieve.host must be set (without [imap], there is no default)".into());
+        }
+        if c.jmap.as_ref().is_some_and(|j| j.token.is_some()) && s.password.is_none() {
+            push("sieve.password must be set: jmap.token doesn't work there".into());
         }
         if s.username.as_deref() == Some("") {
             push("sieve.username must not be empty".into());
@@ -481,8 +492,11 @@ fn validate_account(c: &AccountConfig, file: &Path, config_dir: &Path, issues: &
     }
     if let Some(o) = &c.oauth2 {
         validate_oauth2(o, &mut push);
-        if c.imap.password.is_some() || c.smtp.password.is_some() {
-            push("[oauth2] replaces the passwords: remove imap.password and smtp.password".into());
+        let imap = c.imap.as_ref().is_some_and(|i| i.password.is_some());
+        let smtp = c.smtp.as_ref().is_some_and(|s| s.password.is_some());
+        let jmap = c.jmap.as_ref().is_some_and(|j| j.password.is_some() || j.token.is_some());
+        if imap || smtp || jmap {
+            push("[oauth2] replaces the passwords: remove those of [imap], [smtp] and [jmap]".into());
         }
     }
     if let Some(p) = &c.pgp {
@@ -526,17 +540,40 @@ fn validate_oauth2(o: &OAuth2Config, push: &mut impl FnMut(String)) {
         push("oauth2: set provider (\"google\" or \"microsoft\"), or auth_url, token_url and scopes".into());
     }
     for (key, url) in [("auth_url", &o.auth_url), ("token_url", &o.token_url)] {
-        let Some(url) = url else { continue };
-        let host = |rest: &str| rest.split(['/', ':', '?']).next().unwrap_or_default().to_owned();
-        let ok = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
-            (Some(rest), _) => !host(rest).is_empty(),
-            // Local test servers.
-            (_, Some(rest)) => is_loopback(&host(rest)),
-            _ => false,
-        };
-        if !ok || url.contains(char::is_whitespace) || url.contains('#') {
+        if let Some(url) = url
+            && !is_https(url)
+        {
             push(format!("oauth2.{key} {url:?} is not an https:// address"));
         }
+    }
+}
+
+/// Is `url` an https:// address, or http:// on this machine (test servers)?
+fn is_https(url: &str) -> bool {
+    let host = |rest: &str| rest.split(['/', ':', '?']).next().unwrap_or_default().to_owned();
+    let ok = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => !host(rest).is_empty(),
+        (_, Some(rest)) => is_loopback(&host(rest)),
+        _ => false,
+    };
+    ok && !url.contains(char::is_whitespace) && !url.contains('#')
+}
+
+fn validate_jmap(j: &JmapConfig, oauth2: bool, push: &mut impl FnMut(String)) {
+    if !is_https(&j.url) || j.url.contains('@') {
+        push(format!("jmap.url {:?} is not an https:// address", j.url));
+    }
+    if j.username.as_deref() == Some("") {
+        push("jmap.username must not be empty".into());
+    }
+    match (&j.password, &j.token) {
+        (Some(_), Some(_)) => push("jmap: set either `password` or `token`, not both".into()),
+        (Some(s), None) => validate_secret("jmap.password", s, push),
+        (None, Some(s)) => validate_secret("jmap.token", s, push),
+        (None, None) if !oauth2 => {
+            push("jmap: set `password` or `token` (or `[oauth2]` for the account)".into());
+        }
+        (None, None) => {}
     }
 }
 
@@ -598,7 +635,7 @@ encrypt_when_possible = true
         let p = load_profile(t.path(), "personal").unwrap();
         assert_eq!(p.accounts.len(), 1);
         assert_eq!(p.accounts[0].id, "posteo");
-        assert_eq!(p.accounts[0].config.imap.effective_port(), 993);
+        assert_eq!(p.accounts[0].config.imap.as_ref().unwrap().effective_port(), 993);
         assert!(p.config.store.compress);
     }
 
@@ -948,5 +985,38 @@ encrypt_when_possible = true
         write(t.path(), "profiles/p/accounts/a.toml", &bad);
         let e = load_profile(t.path(), "p").unwrap_err();
         assert!(e.to_string().contains("sync.exclude_folders"), "{e}");
+    }
+
+    #[test]
+    fn jmap_accounts() {
+        let check = |rest: &str| {
+            let t = tempfile::tempdir().unwrap();
+            let head = "name = \"A\"\nemail = \"me@example.org\"\n";
+            write(t.path(), "profiles/p/accounts/a.toml", &format!("{head}{rest}"));
+            load_profile(t.path(), "p")
+        };
+        let problem = |rest: &str, part: &str| {
+            let e = check(rest).unwrap_err().to_string();
+            assert!(e.contains(part), "{e}");
+        };
+        let jmap = "[jmap]\nurl = \"https://mail.example.org\"\n";
+        let password = "password.command = \"x\"\n";
+        let p = check(&format!("{jmap}{password}")).unwrap();
+        assert_eq!(p.accounts[0].config.login_name(), "me@example.org");
+        let p = check(&format!("{jmap}username = \"me\"\ntoken.keyring = \"a=b\"\n")).unwrap();
+        assert_eq!(p.accounts[0].config.login_name(), "me");
+
+        let imap = format!("[imap]\nhost = \"h\"\nusername = \"u\"\n{password}");
+        problem("", "[jmap]");
+        problem(&imap, "[smtp] is missing");
+        problem(&format!("{jmap}{password}{imap}"), "not both");
+        problem(jmap, "`password` or `token`");
+        problem(&format!("{jmap}{password}token.command = \"y\"\n"), "not both");
+        problem(&format!("[jmap]\nurl = \"http://mail.example.org\"\n{password}"), "https://");
+        problem(&format!("[jmap]\nurl = \"https://me:pw@example.org\"\n{password}"), "https://");
+        check(&format!("[jmap]\nurl = \"http://127.0.0.1:8080\"\n{password}")).unwrap();
+        problem(&format!("{jmap}{password}[sieve]\n"), "sieve.host");
+        check(&format!("{jmap}{password}[sieve]\nhost = \"h\"\n")).unwrap();
+        problem(&format!("{jmap}token.command = \"y\"\n[sieve]\nhost = \"h\"\n"), "sieve.password");
     }
 }

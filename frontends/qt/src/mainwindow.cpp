@@ -338,7 +338,7 @@ void MainWindow::createActions()
     help->addAction(tr("Configuration Problems…"), this, &MainWindow::showConfigIssues);
     help->addAction(tr("About Tern"), this, [this] {
         QMessageBox::about(this, tr("About Tern"),
-                           tr("<b>Tern</b> %1<br>A mail client that speaks IMAP and SMTP.<br>"
+                           tr("<b>Tern</b> %1<br>A mail client that speaks IMAP, SMTP and JMAP.<br>"
                               "Configuration: <tt>$XDG_CONFIG_HOME/tern/</tt>")
                                .arg(QStringLiteral(TERN_VERSION)));
     });

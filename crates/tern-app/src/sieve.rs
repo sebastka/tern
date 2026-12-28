@@ -31,8 +31,12 @@ pub async fn run(acc: &AccountRt, action: SieveAction) -> SieveReply {
 }
 
 async fn settings(acc: &AccountRt, c: &SieveConfig) -> BackendResult<SieveSettings> {
-    let imap = &acc.config.config.imap;
-    let credentials = match (c.password.as_ref().or(imap.password.as_ref()), &acc.oauth) {
+    let account = &acc.config.config;
+    let password = match (&account.imap, &account.jmap) {
+        (Some(i), _) => i.password.as_ref(),
+        (None, j) => j.as_ref().and_then(|j| j.password.as_ref()),
+    };
+    let credentials = match (c.password.as_ref().or(password), &acc.oauth) {
         (Some(source), _) => {
             Credentials::Password(acc.password(source).await.map_err(|e| BackendError::Auth(format!("password: {e}")))?)
         }
@@ -40,10 +44,10 @@ async fn settings(acc: &AccountRt, c: &SieveConfig) -> BackendResult<SieveSettin
         (None, None) => return Err(BackendError::Auth("no password configured".into())),
     };
     Ok(SieveSettings {
-        host: c.host.clone().unwrap_or_else(|| imap.host.clone()),
+        host: c.host.clone().or(account.imap.as_ref().map(|i| i.host.clone())).unwrap_or_default(),
         port: c.effective_port(),
         security: security(c.effective_tls()).0,
-        username: c.username.clone().unwrap_or_else(|| imap.username.clone()),
+        username: c.username.clone().unwrap_or_else(|| account.login_name().to_owned()),
         credentials,
     })
 }

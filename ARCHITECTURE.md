@@ -1,7 +1,7 @@
 # Tern — Architecture Decisions
 
 > **Tern** is the working name: a desktop mail client that only speaks standard
-> protocols (IMAP, SMTP, later JMAP), built for KDE Plasma and other Wayland
+> protocols (IMAP, SMTP, JMAP), built for KDE Plasma and other Wayland
 > compositors (Hyprland).
 
 This document records the architecture decisions made so far. Each decision has
@@ -17,7 +17,7 @@ about what replaced what.
 | IMAP4rev1/rev2 (receive and sync) | Exchange/EWS, Graph, proprietary APIs |
 | SMTP submission (send) | Unified inbox |
 | Server-side filters (Sieve through ManageSieve) | |
-| JMAP (next, see §12) | Calendar, contacts, tasks |
+| JMAP (receive, sync and send, see §12) | Calendar, contacts, tasks |
 | Multiple accounts per profile | Built-in settings editor |
 | Multiple profiles, chosen at startup | Plugin system |
 | Full offline operation | |
@@ -36,7 +36,7 @@ run equally well in Plasma and in Hyprland.
 - A mail client mostly parses hostile input (MIME, headers, charsets, HTML,
   attachments). Memory safety removes a whole class of security bugs.
 - The mail ecosystem is mature: `mail-parser`, `mail-builder`, `lettre`,
-  `imap-next`/`async-imap` and `jmap-client`.
+  `imap-next`/`async-imap`.
 - Go was rejected because of its weak GUI story. C++ was rejected for the core
   because of memory safety. The Qt frontend is written in C++, but it only
   displays data and never parses mail (§3, §4).
@@ -110,6 +110,7 @@ tern/
 ├─ crates/
 │  ├─ tern-core/      # domain model, storage, sync engine
 │  ├─ tern-imap/      # IMAP backend (implements MailBackend), ManageSieve client
+│  ├─ tern-jmap/      # JMAP backend (implements MailBackend), sending through JMAP
 │  ├─ tern-smtp/      # SMTP submission + outbox
 │  ├─ tern-pgp/       # gpg and gpgsm subprocess wrappers
 │  ├─ tern-config/    # config file parsing and validation
@@ -156,7 +157,7 @@ through `tern-ffi`), never to `tern-core` or the backends directly.
 - **TLS:** `rustls` with the system certificate store (`rustls-native-certs`). No OpenSSL.
 - **Logging:** `tracing`. Logs go to files under `$XDG_STATE_HOME` (see §7).
 - **Backend abstraction:** a `MailBackend` trait (list folders, sync folder,
-  fetch, store flags, move, append). IMAP implements it first and JMAP later.
+  fetch, store flags, move, append), implemented for IMAP and for JMAP (§12).
 
 ## 5. Configuration: files only
 
@@ -395,15 +396,15 @@ duplicating any of that.
   - A signature is good only if the certificate is trusted and was issued for the address in From.
   - Encrypted mail without integrity protection never loads remote content, unless a good signature inside covers it.
 
-## 12. JMAP: next
+## 12. JMAP
 
-**Decision:** JMAP comes after IMAP, as a second implementation of the
-`MailBackend` trait.
+**Decision:** JMAP is a second implementation of the `MailBackend` trait. An account uses either JMAP, or IMAP with SMTP.
 
-- The local store must not assume IMAP semantics everywhere. For example, a
-  message can belong to several mailboxes in JMAP, which the content-hash blob
-  design (§8) already supports.
-- **Test server:** a local Stalwart container (Docker) in `testenv/`.
+- **The sync engine and the offline queue don't know about it.** They work with folders and numbered messages (UIDs). The JMAP backend keeps a small table (`jmap.sqlite` in the account's data directory) that gives every message a number in each of its mailboxes, and counts changes like IMAP's CONDSTORE. The table can be deleted; the next sync then starts over.
+- A message can belong to several mailboxes. It is then listed in each folder, while its content is stored once (§8).
+- **Sending** goes through the same outbox (§9) as with SMTP.
+- **Push:** one event source connection for the whole account.
+- **Test server:** a local Stalwart container in `testenv/`.
 
 ## 13. Search
 
