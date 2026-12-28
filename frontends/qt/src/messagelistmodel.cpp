@@ -295,9 +295,9 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
         if (col == Column::Date)
             return QLocale().toString(QDateTime::fromSecsSinceEpoch(r->date).toLocalTime(), QLocale::LongFormat);
         if (col == Column::Subject)
-            return r->subject;
+            return literal(r->subject);
         if (col == Column::Correspondent || col == Column::From || col == Column::To)
-            return tr("From: %1\nTo: %2").arg(r->from, r->to);
+            return literal(tr("From: %1\nTo: %2").arg(r->from, r->to));
         if (col == Column::Size)
             return QLocale().toString(r->size);
         if (col == Column::Flag) {

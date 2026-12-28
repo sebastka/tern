@@ -11,10 +11,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::Result;
-use crate::backend::MailBackend;
+use crate::backend::{BackendError, MailBackend};
 use crate::blobs::BlobStore;
 use crate::headers::parse_envelope;
 use crate::model::*;
@@ -57,6 +57,9 @@ pub struct SyncContext<'a> {
 
 const HEADER_BATCH: usize = 250;
 const BODY_BATCH: usize = 25;
+/// A batch has fewer messages if they are large: it is kept in memory, and
+/// lost if the connection breaks.
+const BODY_BATCH_BYTES: u64 = 10 * 1024 * 1024;
 
 impl SyncContext<'_> {
     fn emit(&self, e: SyncEvent) {
@@ -67,6 +70,10 @@ impl SyncContext<'_> {
     /// far as the server sent it along.
     pub async fn sync_folder_list(&self, backend: &mut dyn MailBackend) -> Result<HashMap<String, FolderStatus>> {
         let mut remote = backend.list_folders().await?;
+        // What isn't listed is deleted here, with its messages.
+        if remote.is_empty() {
+            return Err(BackendError::Protocol("the server sent an empty list of folders".into()).into());
+        }
         // Guess only what the server doesn't tell: with a known Sent folder,
         // "Old/Sent" is just a name.
         let known: HashSet<FolderRole> = remote.iter().filter_map(|f| f.role).collect();
@@ -128,6 +135,10 @@ impl SyncContext<'_> {
         let mut new_uids = Vec::new();
         if !unchanged_membership {
             let remote = backend.uids(&folder.name).await?;
+            if remote.is_empty() && st.exists > 0 {
+                let m = format!("the server says that {} has {} messages, but lists none", folder.name, st.exists);
+                return Err(BackendError::Protocol(m).into());
+            }
             let remote_set: HashSet<u32> = remote.iter().copied().collect();
             let local_set: HashSet<u32> = local.iter().copied().collect();
             let gone: Vec<u32> = local.iter().copied().filter(|u| !remote_set.contains(u)).collect();
@@ -187,26 +198,51 @@ impl SyncContext<'_> {
         }
         backend.select(&folder.name).await?;
         let mut done = 0;
+        // Not sent by the server: gone since the headers were fetched (the
+        // next sync notices), or unreadable. Tried again by the next sync.
+        let mut skipped: HashSet<u32> = HashSet::new();
         loop {
-            let missing = self.store.missing_bodies(folder.id, BODY_BATCH)?;
-            if missing.is_empty() {
+            let missing = self.store.missing_bodies(folder.id, BODY_BATCH + skipped.len())?;
+            let mut bytes = 0;
+            let uids: Vec<u32> = missing
+                .iter()
+                .filter(|(uid, _)| !skipped.contains(uid))
+                .take(BODY_BATCH)
+                .take_while(|(_, size)| {
+                    let first = bytes == 0;
+                    bytes += u64::from(*size).max(1);
+                    first || bytes <= BODY_BATCH_BYTES
+                })
+                .map(|(uid, _)| *uid)
+                .collect();
+            if uids.is_empty() {
                 break;
             }
-            let uids: Vec<u32> = missing.iter().map(|(_, u)| *u).collect();
-            let bodies = backend.fetch_bodies(&folder.name, &uids).await?;
+            let bodies = match backend.fetch_bodies(&folder.name, &uids).await {
+                Ok(bodies) => bodies,
+                Err(e) if !e.concerns_one_item() => return Err(e.into()),
+                // One of them may be the reason: get the others.
+                Err(e) => {
+                    warn!(folder = %folder.name, "fetching messages one by one: {e}");
+                    let mut bodies = Vec::new();
+                    for uid in &uids {
+                        match backend.fetch_bodies(&folder.name, &[*uid]).await {
+                            Ok(b) => bodies.extend(b),
+                            Err(e) if !e.concerns_one_item() => return Err(e.into()),
+                            Err(e) => warn!(folder = %folder.name, uid, "skipping a message: {e}"),
+                        }
+                    }
+                    bodies
+                }
+            };
             let mut stored = Vec::with_capacity(bodies.len());
             for (uid, raw) in &bodies {
                 stored.push((*uid, self.blobs.put(raw)?));
             }
             self.blobs.sync()?;
             self.store.set_blobs(folder.id, &stored)?;
-            // Messages that vanished between header and body fetch would loop
-            // forever; drop them from this pass.
             let got: HashSet<u32> = bodies.iter().map(|(u, _)| *u).collect();
-            let vanished: Vec<u32> = uids.iter().copied().filter(|u| !got.contains(u)).collect();
-            if !vanished.is_empty() {
-                self.store.remove_uids(folder.id, &vanished)?;
-            }
+            skipped.extend(uids.iter().filter(|u| !got.contains(u)));
             done += uids.len() as u32;
             self.emit(SyncEvent::Progress {
                 folder: folder.id,

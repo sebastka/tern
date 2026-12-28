@@ -29,7 +29,10 @@
 #include <QPainterPath>
 #include <QPointer>
 #include <QImageReader>
+#include <QInputDialog>
+#include <QLineEdit>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStandardPaths>
 #include <QStyleHints>
 #include <QTextBrowser>
@@ -147,6 +150,13 @@ QWebEnginePage *MessagePage::createWindow(WebWindowType) { return nullptr; }
 
 // ------------------------------------------------------------------ view
 
+/// Names from mail can have any length. The end of a file name matters.
+static QString shortened(const QString &s)
+{
+    constexpr qsizetype Max = 80;
+    return s.size() <= Max ? s : s.left(Max / 2) + u'…' + s.right(Max / 2 - 1);
+}
+
 MessageView::MessageView(QWidget *parent) : QWidget(parent)
 {
     // No storage name → off-the-record: no cookies, cache or storage on disk.
@@ -178,6 +188,7 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
 
     m_page = new MessagePage(m_profile, this);
     connect(m_page, &MessagePage::mailtoClicked, this, &MessageView::mailtoClicked);
+    connect(m_page, &QWebEnginePage::linkHovered, this, &MessageView::linkHovered);
     // A photo looked up in the background for the sender on screen.
     connect(bridge(), &EventBridge::avatarReady, this, [this](const QString &email, const QByteArray &image) {
         if (!m_view || email.compare(qs(m_view->sender.email), Qt::CaseInsensitive) != 0)
@@ -201,6 +212,10 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     f.setPointSizeF(f.pointSizeF() * 1.2);
     m_subject->setFont(f);
     m_subject->setWordWrap(true);
+    // Else the longest word sets how narrow the window can be.
+    m_subject->setMinimumWidth(1);
+    // Others wrote these: never as HTML.
+    m_subject->setTextFormat(Qt::PlainText);
     m_subject->setTextInteractionFlags(Qt::TextSelectableByMouse);
     // Same kind of control as Headers and Source: a toggle button.
     m_plain = new QToolButton(m_header);
@@ -251,6 +266,8 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     nf.setBold(true);
     nf.setPointSizeF(nf.pointSizeF() * 1.05);
     m_senderName->setFont(nf);
+    m_senderName->setTextFormat(Qt::PlainText);
+    m_senderName->setMinimumWidth(1);
     m_senderName->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_date = new QLabel(m_senderBlock);
     m_date->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -258,10 +275,13 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     nameRow->addWidget(m_date, 0, Qt::AlignRight | Qt::AlignTop);
     lines->addLayout(nameRow);
     m_senderEmail = new QLabel(m_senderBlock);
+    m_senderEmail->setTextFormat(Qt::PlainText);
+    m_senderEmail->setMinimumWidth(1);
     m_senderEmail->setTextInteractionFlags(Qt::TextSelectableByMouse);
     lines->addWidget(m_senderEmail);
     m_recipients = new QLabel(m_senderBlock);
     m_recipients->setWordWrap(true);
+    m_recipients->setMinimumWidth(1);
     m_recipients->setTextFormat(Qt::RichText);
     m_recipients->setTextInteractionFlags(Qt::TextBrowserInteraction);
     m_recipients->setOpenExternalLinks(false);
@@ -304,9 +324,25 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     m_remoteBar->addButton(load);
     hl->addWidget(m_remoteBar);
 
-    m_attachmentBar = new QWidget(m_header);
-    m_attachmentLayout = new QHBoxLayout(m_attachmentBar);
+    m_setupBar = new MessageBar(m_header);
+    m_import = new QPushButton(tr("Import Key…"), m_setupBar);
+    connect(m_import, &QPushButton::clicked, this, &MessageView::importKey);
+    m_setupBar->addButton(m_import);
+    hl->addWidget(m_setupBar);
+
+    // Scrolls: attachments must not decide how wide the window is.
+    m_attachmentBar = new QScrollArea(m_header);
+    m_attachmentBar->setFrameShape(QFrame::NoFrame);
+    m_attachmentBar->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_attachmentBar->setWidgetResizable(true);
+    auto *files = new QWidget;
+    m_attachmentLayout = new QHBoxLayout(files);
     m_attachmentLayout->setContentsMargins(0, 0, 0, 0);
+    m_attachmentBar->setWidget(files);
+    files->setAutoFillBackground(false);
+    m_attachmentBar->viewport()->setAutoFillBackground(false);
+    connect(m_attachmentBar->horizontalScrollBar(), &QScrollBar::rangeChanged, this,
+            &MessageView::fitAttachmentBar);
     hl->addWidget(m_attachmentBar);
 
     auto *layout = new QVBoxLayout(this);
@@ -455,6 +491,43 @@ static QString personText(const ffi::Person &p, bool withAddress)
     return withAddress ? QStringLiteral("%1 &lt;%2&gt;").arg(escaped(name), escaped(email)) : escaped(name);
 }
 
+void MessageView::importKey()
+{
+    if (!m_view || !m_key.valid())
+        return;
+    QString text = tr("Enter the setup code that your other mail program showed when it created this message.\n\n"
+                      "Did somebody else send you a code, or is it in a message? Then don't import this key: "
+                      "they could read your encrypted mail.");
+    const QString begins = qs(m_view->setup_code_begins);
+    if (!begins.isEmpty())
+        text += QStringLiteral("\n\n") + tr("The code begins with %1.").arg(begins);
+    bool ok = false;
+    const QString code =
+        QInputDialog::getText(this, tr("Import Key"), text, QLineEdit::Normal, begins, &ok).trimmed();
+    if (!ok || code.isEmpty())
+        return;
+    const Key key = m_key;
+    ffi::AutocryptAction a{};
+    a.kind = ffi::AutocryptActionKind::Import;
+    a.message = key.id;
+    a.code = rs(code);
+    m_import->setEnabled(false);
+    const quint64 request = core().autocrypt(rs(key.account), std::move(a));
+    auto *once = new QObject(this);
+    connect(bridge(), &EventBridge::autocryptReply, once,
+            [this, once, request](const std::shared_ptr<ffi::AutocryptReply> &r) {
+                if (r->request != request)
+                    return;
+                once->deleteLater();
+                m_import->setEnabled(true);
+                if (r->error.empty())
+                    QMessageBox::information(this, tr("Import Key"),
+                                             tr("The key was added to your keyring. This account uses it from now on."));
+                else
+                    QMessageBox::warning(this, tr("Import Key"), literal(qs(r->error)));
+            });
+}
+
 void MessageView::updateRecipients()
 {
     if (!m_view)
@@ -508,10 +581,10 @@ void MessageView::showMessage(const std::shared_ptr<ffi::MessageView> &view)
     m_subject->setText(qs(view->subject).isEmpty() ? tr("(no subject)") : qs(view->subject));
     const QString senderName = qs(view->sender.name), senderEmail = qs(view->sender.email);
     // Fall back to the raw From text if the sender couldn't be parsed.
-    m_senderName->setText(!senderName.isEmpty() ? senderName
-                          : !senderEmail.isEmpty() ? senderEmail
-                                                   : qs(view->from));
-    m_senderEmail->setText(senderName.isEmpty() ? QString() : senderEmail);
+    m_senderName->setText(shortened(!senderName.isEmpty()    ? senderName
+                                    : !senderEmail.isEmpty() ? senderEmail
+                                                             : qs(view->from)));
+    m_senderEmail->setText(senderName.isEmpty() ? QString() : shortened(senderEmail));
     m_senderEmail->setVisible(!senderName.isEmpty() && !senderEmail.isEmpty());
     // The sender's photo if the core has one (`[avatars]`), else initials.
     const QPixmap pic = view->avatar.empty()
@@ -571,32 +644,62 @@ void MessageView::showMessage(const std::shared_ptr<ffi::MessageView> &view)
 
     m_remoteBar->setVisible(view->has_remote_content && !view->remote_allowed);
 
+    m_setupBar->setVisible(view->is_setup);
+    m_import->setVisible(!view->setup_damaged);
+    if (view->setup_damaged)
+        m_setupBar->setMessage(MessageBar::Error, tr("This Autocrypt Setup Message is damaged. Create a new one in the "
+                                                     "other mail program."));
+    else if (view->is_setup)
+        m_setupBar->setMessage(MessageBar::Information,
+                               tr("This message contains the key of this account from another mail program."));
+
     // Attachments.
     while (QLayoutItem *item = m_attachmentLayout->takeAt(0)) {
         delete item->widget();
         delete item;
     }
+    // Hostile mail can have any number: the rest goes into a menu.
+    constexpr int MaxButtons = 30;
+    QMenu *more = nullptr;
+    int shown = 0;
     for (const auto &a : view->attachments) {
-        auto *b = new QToolButton(m_attachmentBar);
         const QString name = qs(a.filename);
-        b->setText(QStringLiteral("%1 (%2)").arg(name, QLocale().formattedDataSize(static_cast<qint64>(a.size))));
-        b->setIcon(QIcon::fromTheme(QStringLiteral("mail-attachment")));
-        b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        b->setToolTip(tr("Open %1 (%2)").arg(name, qs(a.content_type)));
+        const QString label = QStringLiteral("%1 (%2)").arg(
+            shortened(name), QLocale().formattedDataSize(static_cast<qint64>(a.size)));
         const quint32 index = a.index;
         // Click opens; the arrow offers Save As.
-        auto *menu = new QMenu(b);
+        QMenu *menu = nullptr;
+        if (shown++ < MaxButtons) {
+            auto *b = new QToolButton(m_attachmentBar->widget());
+            b->setText(QString(label).replace(u'&', QStringLiteral("&&")));
+            b->setIcon(QIcon::fromTheme(QStringLiteral("mail-attachment")));
+            b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            b->setToolTip(literal(tr("Open %1 (%2)").arg(name, qs(a.content_type))));
+            menu = new QMenu(b);
+            b->setMenu(menu);
+            b->setPopupMode(QToolButton::MenuButtonPopup);
+            connect(b, &QToolButton::clicked, this, [this, index, name] { openAttachment(index, name); });
+            m_attachmentLayout->addWidget(b);
+        } else {
+            if (!more) {
+                auto *b = new QToolButton(m_attachmentBar->widget());
+                b->setText(tr("%n more", nullptr, static_cast<int>(view->attachments.size()) - MaxButtons));
+                more = new QMenu(b);
+                b->setMenu(more);
+                b->setPopupMode(QToolButton::InstantPopup);
+                m_attachmentLayout->addWidget(b);
+            }
+            menu = more->addMenu(QString(label).replace(u'&', QStringLiteral("&&")));
+        }
         menu->addAction(QIcon::fromTheme(QStringLiteral("document-open")), tr("Open"), this,
                         [this, index, name] { openAttachment(index, name); });
         menu->addAction(QIcon::fromTheme(QStringLiteral("document-save-as")), tr("Save As…"), this,
                         [this, index, name] { saveAttachment(index, name); });
-        b->setMenu(menu);
-        b->setPopupMode(QToolButton::MenuButtonPopup);
-        connect(b, &QToolButton::clicked, this, [this, index, name] { openAttachment(index, name); });
-        m_attachmentLayout->addWidget(b);
     }
     m_attachmentLayout->addStretch(1);
     m_attachmentBar->setVisible(!view->attachments.empty());
+    m_attachmentBar->horizontalScrollBar()->setValue(0);
+    fitAttachmentBar();
 
     {
         // A new message starts from `prefer_plain_text`; the button switches
@@ -612,6 +715,13 @@ void MessageView::showMessage(const std::shared_ptr<ffi::MessageView> &view)
                                            : tr("This message has no HTML version"));
     }
     load();
+}
+
+void MessageView::fitAttachmentBar()
+{
+    const QScrollBar *bar = m_attachmentBar->horizontalScrollBar();
+    m_attachmentBar->setFixedHeight(m_attachmentLayout->sizeHint().height()
+                                    + (bar->maximum() > 0 ? bar->sizeHint().height() : 0));
 }
 
 void MessageView::load()
@@ -646,7 +756,8 @@ void MessageView::saveAttachment(quint32 index, const QString &filename)
     if (!file.open(QIODevice::WriteOnly)
         || file.write(reinterpret_cast<const char *>(res.data.data()), static_cast<qint64>(res.data.size()))
                != static_cast<qint64>(res.data.size())) {
-        QMessageBox::warning(this, tr("Save Attachment"), tr("Could not write %1: %2").arg(path, file.errorString()));
+        QMessageBox::warning(this, tr("Save Attachment"),
+                             literal(tr("Could not write %1: %2").arg(path, file.errorString())));
     }
 }
 
@@ -662,6 +773,27 @@ void MessageView::openAttachment(quint32 index, const QString &filename)
     QString safeName = QFileInfo(filename).fileName();
     if (safeName.isEmpty() || safeName.startsWith(u'.'))
         safeName.prepend(QStringLiteral("attachment"));
+    // File systems take 255 bytes; keep the end, which says what it is.
+    while (safeName.toUtf8().size() > 200)
+        safeName.remove(0, 1);
+    // Programs, and what other programs run without asking.
+    static const QStringList risky = {
+        QStringLiteral("desktop"), QStringLiteral("sh"),   QStringLiteral("py"),    QStringLiteral("jar"),
+        QStringLiteral("jnlp"),    QStringLiteral("exe"),  QStringLiteral("msi"),   QStringLiteral("bat"),
+        QStringLiteral("cmd"),     QStringLiteral("ps1"),  QStringLiteral("vbs"),   QStringLiteral("js"),
+        QStringLiteral("html"),    QStringLiteral("htm"),  QStringLiteral("xhtml"), QStringLiteral("shtml"),
+        QStringLiteral("svg"),     QStringLiteral("lnk"),  QStringLiteral("scr"),   QStringLiteral("appimage"),
+        QStringLiteral("run"),     QStringLiteral("deb"),  QStringLiteral("rpm"),   QStringLiteral("flatpakref"),
+        QStringLiteral("xpi"),     QStringLiteral("docm"), QStringLiteral("xlsm"),  QStringLiteral("pptm"),
+    };
+    if (risky.contains(QFileInfo(safeName).suffix(), Qt::CaseInsensitive)
+        && QMessageBox::question(this, tr("Open Attachment"),
+                                 literal(tr("“%1” may contain a program. Only open it if you trust the sender and "
+                                            "expected this file.\n\nOpen it?")
+                                             .arg(safeName)),
+                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+               != QMessageBox::Yes)
+        return;
     const QString dir = openedAttachmentsDir() + u'/' + QString::number(QDateTime::currentMSecsSinceEpoch(), 36);
     if (!QDir().mkpath(dir)) {
         QMessageBox::warning(this, tr("Open Attachment"), tr("Could not create %1.").arg(dir));
@@ -672,7 +804,8 @@ void MessageView::openAttachment(quint32 index, const QString &filename)
     if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)
         || file.write(reinterpret_cast<const char *>(res.data.data()), static_cast<qint64>(res.data.size()))
                != static_cast<qint64>(res.data.size())) {
-        QMessageBox::warning(this, tr("Open Attachment"), tr("Could not write %1: %2").arg(file.fileName(), file.errorString()));
+        QMessageBox::warning(this, tr("Open Attachment"),
+                             literal(tr("Could not write %1: %2").arg(file.fileName(), file.errorString())));
         return;
     }
     file.close();

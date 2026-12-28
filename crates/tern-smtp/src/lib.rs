@@ -53,7 +53,7 @@ pub enum SendError {
     /// The server refused (5xx, bad address, authentication).
     #[error("rejected: {0}")]
     Permanent(String),
-    /// The server refused the access token; the message is fine.
+    /// The server refused the password or access token; the message is fine.
     #[error("sign-in refused: {0}")]
     TokenRefused(String),
 }
@@ -88,11 +88,19 @@ impl Sender {
         };
         let to = recipients.iter().map(|r| addr(r)).collect::<Result<Vec<_>, _>>()?;
         let envelope = Envelope::new(Some(addr(from)?), to).map_err(|e| SendError::Permanent(e.to_string()))?;
-        self.transport.send_raw(&envelope, raw).await.map(|_| ()).map_err(|e| {
+        // lettre only limits the time to connect. For the rest: enough for a
+        // slow line, but a server that says nothing must not block the account.
+        let limit = std::time::Duration::from_secs(300 + raw.len() as u64 / 8192);
+        let sending = tokio::time::timeout(limit, self.transport.send_raw(&envelope, raw)).await;
+        let Ok(sent) = sending else {
+            return Err(SendError::Transient("the server did not answer".into()));
+        };
+        sent.map(|_| ()).map_err(|e| {
             // Google explains a refused token in a challenge, which lettre
             // reports as a client error. Nothing else is one here.
             let auth = e.is_client() || e.status().is_some_and(|c| matches!(c.to_string().as_str(), "534" | "535"));
-            if self.oauth && auth {
+            // With a password, a challenge is never a reason.
+            if auth && (self.oauth || e.status().is_some()) {
                 SendError::TokenRefused(e.to_string())
             } else if e.is_permanent() || e.is_client() {
                 SendError::Permanent(e.to_string())

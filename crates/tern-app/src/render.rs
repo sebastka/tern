@@ -6,14 +6,15 @@
 //! Decrypted content only lives in memory (§11).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
+use mail_parser::{Message, MimeHeaders, PartType};
 use regex::Regex;
+use tern_core::headers::{parse_message, visible};
 use tern_pgp::smime::{CertSignature, CmsKind, cms_kind};
-use tern_pgp::{Signature, Trust};
+use tern_pgp::{Gpg, Signature, Trust};
 
 use crate::crypto::Crypto;
 use crate::types::{AttachmentInfo, CryptoMethod, Person, SignatureState};
@@ -61,6 +62,10 @@ pub struct Rendered {
     pub reply_to: String,
     pub to_list: Vec<String>,
     pub cc_list: Vec<String>,
+    /// Keys of other recipients from the encrypted part (Autocrypt).
+    pub gossip: Vec<tern_autocrypt::Header>,
+    /// See `MessageView::setup`; only the app knows the account.
+    pub setup: Option<crate::types::SetupInfo>,
 }
 
 pub struct RenderOptions<'a> {
@@ -151,10 +156,31 @@ fn signature_state(sig: &Signature) -> (SignatureState, String) {
         Signature::Problem { user_id, reason, .. } => {
             (SignatureState::Warning, format!("Signature from {user_id}: {reason}"))
         }
+        Signature::Peer { fingerprint } => (
+            SignatureState::Warning,
+            format!(
+                "Signed with the key that this address sends along with its mail (Autocrypt). \
+                 Nobody has checked whose key it is: {fingerprint}"
+            ),
+        ),
         Signature::Bad { user_id, .. } => (SignatureState::Bad, format!("BAD signature claiming to be from {user_id}")),
         Signature::UnknownKey { key_id } => (SignatureState::Unknown, format!("Signed with unknown key {key_id}")),
         Signature::Error(e) => (SignatureState::Unknown, format!("Cannot check signature: {e}")),
     }
+}
+
+/// Like [`signature_state`]: somebody the user trusts may still write under
+/// another address, so a good signature must be by a key of `sender`.
+async fn pgp_signature_state(sig: &Signature, sender: &str, gpg: &Gpg) -> (SignatureState, String) {
+    let (state, text) = signature_state(sig);
+    if let Signature::Good { user_id, fingerprint, .. } = sig
+        && state == SignatureState::Good
+        && !tern_pgp::user_id_is(user_id, sender)
+        && !gpg.key_is_for(fingerprint, sender).await.unwrap_or(false)
+    {
+        return (SignatureState::Warning, format!("{text}, but this key is not for the sender {sender}"));
+    }
+    (state, text)
 }
 
 /// Like [`signature_state`]. A certificate is trusted because of who issued
@@ -188,9 +214,7 @@ fn cms_part<'a>(part: &'a mail_parser::MessagePart<'_>) -> Option<(&'a [u8], Cms
 fn people(a: Option<&mail_parser::Address<'_>>) -> Vec<Person> {
     a.map(|a| {
         a.iter()
-            .filter_map(|x| {
-                Some(Person { name: x.name().unwrap_or_default().trim().to_owned(), email: x.address()?.to_owned() })
-            })
+            .filter_map(|x| Some(Person { name: visible(x.name().unwrap_or_default()), email: visible(x.address()?) }))
             .collect()
     })
     .unwrap_or_default()
@@ -201,8 +225,8 @@ pub(crate) fn addr_list(a: Option<&mail_parser::Address<'_>>) -> (String, Vec<St
     let items: Vec<(String, String)> = a
         .iter()
         .filter_map(|x| {
-            let email = x.address()?.to_owned();
-            let name = x.name().map(str::to_owned).unwrap_or_default();
+            let email = visible(x.address()?);
+            let name = x.name().map(visible).unwrap_or_default();
             Some((name, email))
         })
         .collect();
@@ -211,10 +235,13 @@ pub(crate) fn addr_list(a: Option<&mail_parser::Address<'_>>) -> (String, Vec<St
         .map(|(n, e)| if n.is_empty() { e.clone() } else { format!("{n} <{e}>") })
         .collect::<Vec<_>>()
         .join(", ");
-    let full = items
-        .iter()
-        .map(|(n, e)| if n.is_empty() { e.clone() } else { format!("\"{}\" <{e}>", n.replace('"', "")) })
-        .collect();
+    let full =
+        items
+            .iter()
+            .map(|(n, e)| {
+                if n.is_empty() { e.clone() } else { format!("\"{}\" <{e}>", n.replace('"', "").replace('\\', "\\\\")) }
+            })
+            .collect();
     (display, full)
 }
 
@@ -276,10 +303,9 @@ pub fn header_fields(msg: &Message<'_>, raw: &[u8]) -> Vec<(String, String)> {
 /// What was found goes into `r`, whose `from_address` S/MIME signatures are
 /// compared with. `None` if decryption failed: `r.text` says why.
 pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered) -> Option<Vec<u8>> {
-    let parser = MessageParser::default();
     let mut content: Vec<u8> = raw.to_vec();
     for _ in 0..4 {
-        let Some(msg) = parser.parse(&content) else { break };
+        let Some(msg) = parse_message(&content) else { break };
         let root = &msg.parts[0];
         if let Some((cms, kind)) = cms_part(root) {
             if kind == CmsKind::Signed {
@@ -324,9 +350,11 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
             match data {
                 Some(ct) => match crypto.gpg.decrypt(&ct).await {
                     Ok(d) => {
-                        if let Some(sig) = &d.signature {
-                            (r.signature, r.signature_text) = signature_state(sig);
-                        }
+                        // As above: only a signature inside counts.
+                        (r.signature, r.signature_text) = match &d.signature {
+                            Some(sig) => pgp_signature_state(sig, &r.from_address, &crypto.gpg).await,
+                            None => Default::default(),
+                        };
                         content = d.plaintext;
                         continue;
                     }
@@ -354,9 +382,10 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
                     let signed = canonical_crlf(signed).into_owned();
                     r.method.get_or_insert(method);
                     let state = match method {
-                        CryptoMethod::OpenPgp => {
-                            crypto.gpg.verify_detached(&signed, &sig).await.map(|s| signature_state(&s))
-                        }
+                        CryptoMethod::OpenPgp => match crypto.gpg.verify_detached(&signed, &sig).await {
+                            Ok(s) => Ok(pgp_signature_state(&s, &r.from_address, &crypto.gpg).await),
+                            Err(e) => Err(e),
+                        },
                         CryptoMethod::Smime => crypto
                             .gpgsm
                             .verify_detached(&signed, &sig)
@@ -388,14 +417,13 @@ pub(crate) fn protected_subject<'a>(content: &'a Message<'_>, r: &Rendered) -> O
 
 /// Render a raw message. Never fails: problems are shown in the document.
 pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
-    let parser = MessageParser::default();
-    let Some(outer) = parser.parse(raw) else {
+    let Some(outer) = parse_message(raw) else {
         let text = String::from_utf8_lossy(raw).into_owned();
         return Rendered { text_doc: text_document(&text), text, ..Default::default() };
     };
 
     let mut r = Rendered {
-        subject: outer.subject().unwrap_or("").to_owned(),
+        subject: visible(outer.subject().unwrap_or("")),
         date: outer.date().map(|d| d.to_timestamp()).unwrap_or(0),
         remote_allowed: opts.allow_remote,
         message_id: outer.message_id().map(str::to_owned),
@@ -403,7 +431,7 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
         ..Default::default()
     };
     (r.from, _) = addr_list(outer.from());
-    r.from_address = outer.from().and_then(|a| a.first()).and_then(|a| a.address()).unwrap_or("").to_owned();
+    r.from_address = visible(outer.from().and_then(|a| a.first()).and_then(|a| a.address()).unwrap_or(""));
     (r.to, r.to_list) = addr_list(outer.to());
     (r.cc, r.cc_list) = addr_list(outer.cc());
     r.sender = people(outer.from()).into_iter().next().unwrap_or_default();
@@ -428,15 +456,21 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
     let allow_remote = opts.allow_remote && !sealed;
     r.remote_allowed = allow_remote;
 
-    let Some(body) = parser.parse(&content) else {
+    let Some(body) = parse_message(&content) else {
         r.text = String::from_utf8_lossy(&content).into_owned();
         r.text_doc = text_document(&r.text);
         return r;
     };
 
-    if let Some(s) = protected_subject(&body, &r).map(str::to_owned) {
+    if let Some(s) = protected_subject(&body, &r).map(visible) {
         r.subject = s;
         r.subject_decrypted = true;
+    }
+
+    if r.encrypted {
+        let to = [outer.to(), outer.cc(), outer.reply_to()].into_iter().flat_map(people);
+        let to: Vec<String> = to.map(|p| p.email).collect();
+        r.gossip = tern_autocrypt::gossip(&body, &to);
     }
 
     let mut text = body_text(&body);
@@ -448,9 +482,10 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
         (r.encrypted, r.method) = (true, Some(CryptoMethod::OpenPgp));
         match opts.crypto.gpg.decrypt(armored.as_bytes()).await {
             Ok(d) => {
-                if let Some(sig) = &d.signature {
-                    (r.signature, r.signature_text) = signature_state(sig);
-                }
+                (r.signature, r.signature_text) = match &d.signature {
+                    Some(sig) => pgp_signature_state(sig, &r.from_address, &opts.crypto.gpg).await,
+                    None => Default::default(),
+                };
                 text = String::from_utf8_lossy(&d.plaintext).into_owned();
             }
             Err(e) => {
@@ -461,26 +496,26 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
     } else if let Some(signed) = armored_block(&text, "PGP SIGNED MESSAGE")
         && let Ok((plain, sig)) = opts.crypto.gpg.verify_inline(signed.as_bytes()).await
     {
-        (r.signature, r.signature_text) = signature_state(&sig);
+        (r.signature, r.signature_text) = pgp_signature_state(&sig, &r.from_address, &opts.crypto.gpg).await;
         text = String::from_utf8_lossy(&plain).into_owned();
     }
 
     // Attachments and inline parts. Parts the HTML shows through `cid:` are
     // part of the body, not attachments.
-    let html_source: String = body
-        .html_body
-        .iter()
-        .filter_map(|&i| body.parts.get(i as usize))
-        .filter_map(|p| match &p.body {
-            PartType::Html(h) => Some(h.as_ref()),
-            _ => None,
-        })
-        .collect();
+    let html = body_html(&body);
+    let shown: HashSet<String> =
+        html.iter().flat_map(|h| CID.captures_iter(h)).map(|c| percent_decode(&c[1])).collect();
+    // Only pictures: other files must not disappear by being mentioned.
     let shown_inline = |p: &mail_parser::MessagePart<'_>| {
-        p.content_id().is_some_and(|cid| html_source.contains(&format!("cid:{}", cid.trim_matches(['<', '>']))))
+        p.content_type().is_some_and(|c| c.ctype().eq_ignore_ascii_case("image"))
+            && p.content_id().is_some_and(|cid| shown.contains(cid.trim_matches(['<', '>'])))
     };
-    for (n, a) in body.attachments().filter(|a| !shown_inline(a)).enumerate() {
-        let filename = a.attachment_name().map(str::to_owned).unwrap_or_else(|| format!("attachment-{}", n + 1));
+    for (n, a) in body.attachments().filter(|a| !shown_inline(a)).take(MAX_ATTACHMENTS).enumerate() {
+        let filename = a
+            .attachment_name()
+            .map(visible)
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| format!("attachment-{}", n + 1));
         let content_type = a
             .content_type()
             .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
@@ -498,15 +533,7 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
         }
     }
 
-    let html = body
-        .html_body
-        .iter()
-        .filter_map(|&i| body.parts.get(i as usize))
-        .find_map(|p| match &p.body {
-            PartType::Html(h) => Some(h.to_string()),
-            _ => None,
-        })
-        .filter(|_| !r.decryption_failed && !inline_pgp);
+    let html = html.filter(|_| !r.decryption_failed && !inline_pgp);
     if let Some(html) = html {
         let (clean, blocked_images) = sanitize(&html, &opts.url_base, !allow_remote);
         r.has_remote_content = blocked_images || REMOTE.is_match(&clean);
@@ -524,25 +551,61 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
     r
 }
 
-/// The text body; HTML-only messages are converted to text. format=flowed is
-/// decoded.
-pub(crate) fn body_text(m: &Message<'_>) -> String {
-    let flowed = m.text_body.iter().filter_map(|&i| m.parts.get(i as usize)).find_map(|p| match &p.body {
+/// Hostile mail can have any number.
+const MAX_ATTACHMENTS: usize = 1000;
+
+static CID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcid:([^\s"'<>()]+)"#).expect("valid regex"));
+
+/// The parts that make up the body. There may be several, with attachments
+/// between them or a mailing list's footer at the end.
+fn body_parts<'a>(m: &'a Message<'_>, list: &'a [u32]) -> impl Iterator<Item = &'a mail_parser::MessagePart<'a>> {
+    list.iter().filter(|i| !m.attachments.contains(i)).filter_map(|&i| m.parts.get(i as usize))
+}
+
+/// The HTML body, if there is one.
+fn body_html(m: &Message<'_>) -> Option<String> {
+    let mut found = false;
+    let mut out = String::new();
+    for p in body_parts(m, &m.html_body) {
+        match &p.body {
+            PartType::Html(h) => {
+                found = true;
+                out.push_str(h);
+            }
+            PartType::Text(_) => {
+                out.push_str(&format!("<div style=\"white-space: pre-wrap\">{}</div>", escape(&part_text(p))));
+            }
+            _ => {}
+        }
+    }
+    found.then_some(out)
+}
+
+/// The text of a text or HTML part.
+fn part_text(p: &mail_parser::MessagePart<'_>) -> String {
+    match &p.body {
         PartType::Text(t) => {
             let ct = p.content_type();
             let is_flowed = ct.and_then(|c| c.attribute("format")).is_some_and(|f| f.eq_ignore_ascii_case("flowed"));
             let delsp = ct.and_then(|c| c.attribute("delsp")).is_some_and(|f| f.eq_ignore_ascii_case("yes"));
-            Some(if is_flowed { unflow(t, delsp) } else { t.to_string() })
+            if is_flowed { unflow(t, delsp) } else { t.to_string() }
         }
-        _ => None,
-    });
-    if let Some(t) = flowed {
-        return t;
+        PartType::Html(h) => html2text::from_read(crate::format::limit_depth(h).as_bytes(), 80).unwrap_or_default(),
+        _ => String::new(),
     }
-    if let Some(html) = m.body_html(0) {
-        return html2text::from_read(html.as_bytes(), 80).unwrap_or_default();
+}
+
+/// The text body; HTML-only messages are converted to text. format=flowed is
+/// decoded.
+pub(crate) fn body_text(m: &Message<'_>) -> String {
+    let mut out = String::new();
+    for text in body_parts(m, &m.text_body).map(part_text).filter(|t| !t.is_empty()) {
+        if !out.is_empty() {
+            out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
+        }
+        out.push_str(&text);
     }
-    m.body_text(0).map(|t| t.into_owned()).unwrap_or_default()
+    out
 }
 
 /// Decode format=flowed (RFC 3676) into logical lines.
@@ -647,7 +710,7 @@ pub fn sanitize(html: &str, url_base: &str, block_images: bool) -> (String, bool
             }
             Some(value.into())
         });
-    let clean = b.clean(html).to_string();
+    let clean = b.clean(&crate::format::limit_depth(html)).to_string();
     (clean, blocked.load(Ordering::Relaxed))
 }
 
@@ -786,7 +849,7 @@ mod tests {
             Subject: =?utf-8?b?SMOpbGxv?=\r\n\
             Message-ID: <abc@example.org>\r\n\
             X-Custom: kept   as is\r\n\r\nbody\r\n";
-        let msg = MessageParser::default().parse(&raw[..]).unwrap();
+        let msg = parse_message(&raw[..]).unwrap();
         let h = header_fields(&msg, raw);
         let get = |n: &str| h.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
         assert_eq!(h.len(), 5);
@@ -828,6 +891,49 @@ PDF\r\n--m--\r\n";
         assert_eq!(r.attachments.len(), 1);
         assert_eq!(r.attachments[0].0.filename, "doc.pdf");
         assert_eq!(r.cids["logo@x"].1, b"hello");
+    }
+
+    #[tokio::test]
+    async fn everything_is_shown() {
+        let crypto = Crypto::from(tern_pgp::Gpg::new("gpg"));
+        let opts = RenderOptions { crypto: &crypto, allow_remote: false, url_base: "tern-msg:/a/1".into() };
+        let mail = |parts: &[(&str, &str)]| {
+            let parts: String = parts.iter().map(|(h, b)| format!("--m\r\nContent-Type: {h}\r\n\r\n{b}\r\n")).collect();
+            format!("Content-Type: multipart/mixed; boundary=m\r\n\r\n{parts}--m--\r\n")
+        };
+        let pdf = "application/pdf; name=a.pdf\r\nContent-Disposition: attachment\r\nContent-ID: <image1>";
+        let note = "text/plain; name=note.txt\r\nContent-Disposition: attachment; filename=note.txt";
+
+        let r =
+            render(mail(&[("text/plain", "ONE"), (pdf, "x"), ("text/plain", "TWO"), (note, "NOTE")]).as_bytes(), &opts)
+                .await;
+        assert_eq!(r.text.split_whitespace().collect::<Vec<_>>(), ["ONE", "TWO"]);
+        let names = |r: &Rendered| r.attachments.iter().map(|a| a.0.filename.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&r), ["a.pdf", "note.txt"]);
+
+        let html = "<p>ONE <img src=\"cid:image10\"> <a href=\"cid:image1\">x</a>";
+        let png = "image/png\r\nContent-ID: <image10>";
+        let raw = mail(&[("text/html", html), (pdf, "x"), (png, "x"), ("text/plain", "<TWO>"), ("text/html", "THREE")]);
+        let r = render(raw.as_bytes(), &opts).await;
+        let doc = r.html_doc.as_deref().unwrap();
+        assert!(doc.contains("ONE") && doc.contains("&lt;TWO&gt;") && doc.contains("THREE"), "{doc}");
+        assert_eq!(names(&r), ["a.pdf"]);
+    }
+
+    /// These took from seconds to minutes, or ended the process.
+    #[tokio::test]
+    async fn deeply_nested_mail() {
+        let crypto = Crypto::from(tern_pgp::Gpg::new("gpg"));
+        let opts = RenderOptions { crypto: &crypto, allow_remote: false, url_base: "tern-msg:/a/1".into() };
+        let start = std::time::Instant::now();
+        for tags in ["<ul><li>", "<div>", "<blockquote>"] {
+            let raw = format!("Content-Type: text/html\r\n\r\n{}Hello", tags.repeat(30_000));
+            let r = render(raw.as_bytes(), &opts).await;
+            assert!(r.text.contains("Hello") && r.html_doc.unwrap().contains("Hello"), "{tags}");
+        }
+        let r = render("Content-Type:message/rfc822\n\n".repeat(38_000).as_bytes(), &opts).await;
+        assert!(r.text.contains("message/rfc822"));
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[tokio::test]

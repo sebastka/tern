@@ -244,8 +244,15 @@ impl Store {
         }
         let remote_names: HashSet<&str> = remote.iter().map(|f| f.name.as_str()).collect();
         for name in existing.keys().filter(|n| !remote_names.contains(n.as_str())) {
-            tx.execute("DELETE FROM folders WHERE name = ?1", [name])?;
-            changed = true;
+            // Not if something in it exists only here: messages still to be
+            // uploaded or moved there. Or if the folder itself does.
+            let create = serde_json::to_string(&PendingOp::CreateFolder { name: name.clone() })?;
+            changed |= 0 < tx.execute(
+                "DELETE FROM folders WHERE name = ?1
+                 AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = folders.id AND uid IS NULL)
+                 AND NOT EXISTS (SELECT 1 FROM pending_ops WHERE op = ?2)",
+                params![name, create],
+            )?;
         }
         tx.commit()?;
         Ok(changed)
@@ -426,11 +433,12 @@ impl Store {
         Ok(n)
     }
 
-    /// Messages whose body isn't downloaded yet, newest first.
-    pub fn missing_bodies(&self, folder: FolderId, limit: usize) -> Result<Vec<(MessageId, u32)>> {
+    /// UID and size of the messages whose body isn't downloaded yet, newest
+    /// first.
+    pub fn missing_bodies(&self, folder: FolderId, limit: usize) -> Result<Vec<(u32, u32)>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT id, uid FROM messages WHERE folder_id = ?1 AND blob IS NULL AND uid IS NOT NULL
+            "SELECT uid, size FROM messages WHERE folder_id = ?1 AND blob IS NULL AND uid IS NOT NULL
              ORDER BY date DESC LIMIT ?2",
         )?;
         let v = st
@@ -675,6 +683,18 @@ impl Store {
         Ok(v)
     }
 
+    /// Received mail, as far as the folder tells: like
+    /// [`Self::referenced_blobs`], without junk and drafts.
+    pub fn received_blobs(&self) -> Result<HashSet<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT m.blob FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.blob IS NOT NULL AND ifnull(f.role, '') NOT IN ('junk', 'drafts')",
+        )?;
+        let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
     /// The files of these blobs are gone: messages the server still has are
     /// marked as not downloaded, so they are fetched again. Returns how many.
     pub fn forget_blobs(&self, hashes: &[String]) -> Result<usize> {
@@ -817,6 +837,16 @@ impl Store {
     pub fn remove_op(&self, id: i64) -> Result<()> {
         self.conn().execute("DELETE FROM pending_ops WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// The op is about to be sent to the server. Returns whether it was
+    /// before: then its effect may be there already, although no answer came.
+    pub fn op_started(&self, id: i64) -> Result<bool> {
+        let conn = self.conn();
+        let before: Option<String> =
+            conn.query_row("SELECT last_error FROM pending_ops WHERE id = ?1", [id], |r| r.get(0))?;
+        conn.execute("UPDATE pending_ops SET last_error = 'interrupted' WHERE id = ?1", [id])?;
+        Ok(before.is_some())
     }
 
     /// Record a failed attempt. Returns the new attempt count.

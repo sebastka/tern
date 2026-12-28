@@ -113,6 +113,7 @@ tern/
 │  ├─ tern-jmap/      # JMAP backend (implements MailBackend), sending through JMAP
 │  ├─ tern-smtp/      # SMTP submission + outbox
 │  ├─ tern-pgp/       # gpg and gpgsm subprocess wrappers
+│  ├─ tern-autocrypt/ # Autocrypt rules: header, known keys, recommendation, setup messages
 │  ├─ tern-config/    # config file parsing and validation
 │  ├─ tern-app/       # UI-agnostic facade: commands, events, view models
 │  └─ tern-ffi/       # cxx bridge over tern-app (staticlib for C++)
@@ -261,6 +262,7 @@ Mail store layout:
    ├─ blobs/
    │  └─ 3f/
    │     └─ 3fa9…c21.eml.zst    # raw RFC 5322 bytes, zstd-compressed
+   ├─ autocrypt.sqlite          # keys from received mail, with `[autocrypt]` (§11)
    ├─ outbox/                   # queued outgoing messages (raw .eml)
    └─ drafts/                   # autosaved messages of open composers
 ```
@@ -390,7 +392,8 @@ duplicating any of that.
   search index.
 - **Subject:** sent inside the encrypted part (RFC 9788 header protection); servers see `[...]`. Can be turned off (`pgp.encrypt_subject`).
 - **Key lookup:** recipient keys come from the local keyring. WKD lookup
-  (`gpg --locate-keys`) is optional. Autocrypt is postponed.
+  (`gpg --locate-keys`) is optional.
+- **Autocrypt** (Level 1, opt-in with `[autocrypt]`): keys arrive in the headers of received mail. They are kept per account in `autocrypt.sqlite`, never in the user's keyring, and handed to `gpg` for a single call. They only fill gaps: a key from the keyring always wins. Signatures checked with them are never shown as good.
 - **S/MIME:** through `gpgsm` in the same way, with `[smime]` per account (a certificate belongs to one address). Send: `multipart/signed` and encrypted `application/pkcs7-mime` (RFC 8551), signed first, then encrypted. Read: also opaque signed messages.
   - **Opening a message never asks, never uses the network and never changes what is trusted.** Without precautions, `gpgsm` does all three.
   - A signature is good only if the certificate is trusted and was issued for the address in From.

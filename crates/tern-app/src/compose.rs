@@ -1,9 +1,13 @@
 //! Composing: address parsing, reply/forward templates and building the
 //! outgoing RFC 5322 message, signed and/or encrypted with PGP/MIME or S/MIME.
 
+use std::collections::HashMap;
+
 use mail_parser::MessageParser;
+use tern_autocrypt::canonical;
 use tern_core::headers::base_subject;
 use tern_core::model::Address;
+use tern_pgp::Recipient;
 use tern_smtp::mime::{self, Attachment, Headers};
 
 use crate::crypto::Crypto;
@@ -18,9 +22,16 @@ pub fn parse_addresses(input: &str) -> Result<Vec<Address>, String> {
     if input.is_empty() {
         return Ok(Vec::new());
     }
-    let header = format!("To: {}\r\n\r\n", input.replace(['\r', '\n'], " "));
+    // What looks encoded was decoded before, or typed like that. Decoding it
+    // (again) could bring back line breaks, for example.
+    const BREAK: &str = "=\u{e000}?";
+    let header = format!("To: {}\r\n\r\n", input.replace(char::is_control, " ").replace("=?", BREAK));
     let msg = MessageParser::default().parse_headers(header.as_bytes()).ok_or("cannot parse addresses")?;
-    let list = tern_core::headers::addresses_of(msg.to());
+    let mut list = tern_core::headers::addresses_of(msg.to());
+    for a in &mut list {
+        a.name = a.name.take().map(|n| n.replace(BREAK, "=?"));
+        a.email = a.email.replace(BREAK, "=?");
+    }
     if list.is_empty() || list.iter().any(|a| !valid_email(&a.email)) {
         return Err(format!("invalid address in {input:?}"));
     }
@@ -29,7 +40,7 @@ pub fn parse_addresses(input: &str) -> Result<Vec<Address>, String> {
 
 fn valid_email(e: &str) -> bool {
     matches!(e.rsplit_once('@'), Some((l, d)) if !l.is_empty() && (d.contains('.') || d == "localhost"))
-        && !e.contains(char::is_whitespace)
+        && !e.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';'))
 }
 
 fn quote_text(text: &str) -> String {
@@ -202,6 +213,17 @@ pub struct Sender<'a> {
     /// `[pgp] key` or `[smime] key`
     pub key: Option<&'a str>,
     pub encrypt_subject: bool,
+    pub autocrypt: Option<Autocrypt>,
+}
+
+/// For accounts with `[autocrypt]`.
+#[derive(Debug, Default)]
+pub struct Autocrypt {
+    /// The `Autocrypt` field with the sender's own key, if it has one.
+    pub header: Option<String>,
+    /// Keys of recipients, by canonical address, for those without one in the
+    /// user's keyring.
+    pub keys: HashMap<String, Vec<u8>>,
 }
 
 /// A message ready for the outbox.
@@ -261,6 +283,57 @@ fn signing_key<'a>(draft: &Draft, sender: &Sender<'a>) -> Result<&'a str, String
         CryptoMethod::OpenPgp => "no PGP key configured for signing".into(),
         CryptoMethod::Smime => "no S/MIME certificate configured for signing".into(),
     })
+}
+
+/// The key for each of `addresses`: from the user's keyring or WKD, else one
+/// learnt through Autocrypt.
+async fn recipient_keys(
+    addresses: &[String],
+    sender: &Sender<'_>,
+    gpg: &tern_pgp::Gpg,
+) -> Result<Vec<Recipient>, String> {
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for a in addresses {
+        let learnt = || sender.autocrypt.as_ref()?.keys.get(&canonical(a)).cloned();
+        match gpg.find_recipient(a).await.map_err(|e| e.to_string())?.map(Recipient::Keyring) {
+            Some(r) => found.push(r),
+            None => match learnt() {
+                Some(key) => found.push(Recipient::Key(key)),
+                None => missing.push(a.clone()),
+            },
+        }
+    }
+    if missing.is_empty() { Ok(found) } else { Err(tern_pgp::PgpError::MissingKeys(missing.join(", ")).to_string()) }
+}
+
+/// `Autocrypt-Gossip` fields for the encrypted part, so that recipients can
+/// answer all others encrypted. `addresses` never includes Bcc.
+async fn gossip(addresses: &[String], keys: &[Recipient], own: &str, gpg: &tern_pgp::Gpg) -> Vec<u8> {
+    let mut lines = String::new();
+    let mut seen = vec![canonical(own)];
+    for (address, key) in addresses.iter().zip(keys) {
+        let addr = canonical(address);
+        if seen.contains(&addr) {
+            continue;
+        }
+        let key = match key {
+            Recipient::Key(key) => key.clone(),
+            Recipient::Keyring(fingerprint) => match gpg.export_minimal(fingerprint, address, false).await {
+                Ok(key) => key,
+                // They then have to ask for the key, as without Autocrypt.
+                Err(e) => {
+                    tracing::warn!("no gossip about a recipient: {e}");
+                    continue;
+                }
+            },
+        };
+        if let Some(value) = (tern_autocrypt::Header { addr: addr.clone(), mutual: false, key }).format() {
+            lines.push_str(&format!("Autocrypt-Gossip: {value}\r\n"));
+        }
+        seen.push(addr);
+    }
+    // Alone, a recipient learns nothing from it.
+    if seen.len() > 2 { lines.into_bytes() } else { Vec::new() }
 }
 
 /// Sign a content entity, without encryption.
@@ -333,8 +406,13 @@ pub async fn build(
             crypto.smime_encrypt(&signed, &visible, sender.key).await.map_err(|e| e.to_string())?
         } else {
             let gpg = &crypto.gpg;
-            let keys = gpg.resolve_recipients(&visible).await.map_err(|e| e.to_string())?;
-            let hidden_keys = gpg.resolve_recipients(&hidden).await.map_err(|e| e.to_string())?;
+            let keys = recipient_keys(&visible, sender, gpg).await?;
+            let hidden_keys = recipient_keys(&hidden, sender, gpg).await?;
+            let content = if sender.autocrypt.is_some() {
+                [gossip(&visible, &keys, &sender.from.email, gpg).await, content].concat()
+            } else {
+                content
+            };
             let sign_key = if draft.sign { Some(signing_key(draft, sender)?) } else { None };
             let armored =
                 gpg.encrypt(&content, &keys, &hidden_keys, sign_key, sender.key).await.map_err(|e| e.to_string())?;
@@ -346,6 +424,9 @@ pub async fn build(
         content
     };
 
+    if let Some(value) = sender.autocrypt.as_ref().and_then(|a| a.header.clone()) {
+        headers.extra.push(("Autocrypt".into(), value));
+    }
     Ok(Built { raw: mime::message(&headers, &content), from: sender.from.email.clone(), recipients, subject_hidden })
 }
 
@@ -364,6 +445,40 @@ fn sanitize_filename(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Encoded twice, a name could once add header fields to a reply.
+    #[test]
+    fn names_cannot_inject_headers() {
+        let nested = "=3D=3Futf-8=3Fq=3FA=3D0D=3D0ABcc=3A=3D20evil=3D40e=2Eorg=3F=3D";
+        let raw = format!("From: =?utf-8?q?{nested}?= <a@b.org>\r\n\r\nhi");
+        let msg = tern_core::headers::parse_message(raw.as_bytes()).unwrap();
+        let reply_to = crate::render::addr_list(msg.from()).1.join(", ");
+        let mut link = Draft::default();
+        let encoded = "%3D%3Futf-8%3Fq%3FA%3D0D%3D0ABcc%3A%3D20evil%3D40e.org%3F%3D";
+        apply_mailto(&mut link, &format!("mailto:?to={encoded}%20%3Ca%40b.org%3E"));
+        for to in [reply_to, link.to] {
+            let list = parse_addresses(&to).unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].email, "a@b.org");
+            let name = list[0].name.as_deref().unwrap();
+            // Decoded once, not twice.
+            assert!(name.contains("=20evil=40e.org?="), "{name:?} from {to:?}");
+            // The recipient sees the same.
+            let header = format!("To: {}\r\n\r\n", mime::format_address(&list[0]));
+            let got = tern_core::headers::parse_envelope(header.as_bytes(), None);
+            assert_eq!(got.to[0].name.as_deref(), Some(name));
+        }
+        let evil = Address { name: Some("A\r\nBcc: x@y.z".into()), email: "a@b.org\r\nCc: q".into() };
+        assert!(!mime::format_address(&evil).contains(['\r', '\n']));
+    }
+
+    #[test]
+    fn backslash_in_a_name() {
+        let msg = tern_core::headers::parse_message(b"From: \"Bob\\\\\" <b@e.org>\r\n\r\nx").unwrap();
+        let full = crate::render::addr_list(msg.from()).1.join(", ");
+        let list = parse_addresses(&full).unwrap();
+        assert_eq!((list[0].name.as_deref(), list[0].email.as_str()), (Some("Bob\\"), "b@e.org"));
+    }
 
     #[test]
     fn addresses() {
@@ -423,8 +538,12 @@ mod tests {
     #[tokio::test]
     async fn builds_markdown_and_html_messages() {
         let gpg = Crypto::from(tern_pgp::Gpg::new("gpg"));
-        let sender =
-            Sender { from: Address { name: None, email: "me@x.org".into() }, key: None, encrypt_subject: true };
+        let sender = Sender {
+            from: Address { name: None, email: "me@x.org".into() },
+            key: None,
+            encrypt_subject: true,
+            autocrypt: None,
+        };
         let d = Draft {
             to: "a@x.org".into(),
             subject: "Hi".into(),
@@ -451,6 +570,7 @@ mod tests {
             from: Address { name: Some("Me".into()), email: "me@x.org".into() },
             key: None,
             encrypt_subject: true,
+            autocrypt: None,
         };
         let d = Draft {
             to: "a@x.org".into(),

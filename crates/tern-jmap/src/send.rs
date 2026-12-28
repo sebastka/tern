@@ -33,7 +33,7 @@ impl JmapClient {
             .await?;
         let identity = identity(answers.get(0)?, m.from)
             .ok_or_else(|| BackendError::Refused(format!("the server doesn't let you send as {}", m.from)))?;
-        let folders = mailboxes(answers.get(1)?);
+        let folders = mailboxes(answers.get(1)?)?;
         let with_role = |role| folders.iter().find(|f: &&Mailbox| f.role == Some(role)).cloned();
         let sent = match m.sent_folder {
             Some(name) => Some(self.ensure_mailbox(name).await?),
@@ -161,7 +161,7 @@ impl JmapClient {
     }
 
     async fn mailboxes(&self) -> BackendResult<Vec<Mailbox>> {
-        Ok(mailboxes(self.call(vec![mailbox_get()]).await?.get(0)?))
+        mailboxes(self.call(vec![mailbox_get()]).await?.get(0)?)
     }
 }
 

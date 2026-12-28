@@ -284,6 +284,32 @@ the implementation deliberately does less than the architecture describes
 - **Which method a new message uses:** what the original used, for replies; else OpenPGP, unless the account has only `[smime]` or gets `[pgp]` from the profile. Stored drafts are encrypted with the message's method if there is a key for it, else with the other.
 - **Tests** create their own authority with `gpgsm` alone, so no secret key is in the repository. They are skipped without `gpgsm`, but fail if `TERN_TEST_GPGSM` is set, as in CI.
 
+## Autocrypt (`tern-autocrypt`, `tern-app::autocrypt`)
+
+- **Opt-in:** it adds a header of about 1 KB to every message and changes which mail is encrypted.
+- **Keys of others never enter the GnuPG keyring.** They are unverified, and other programs use the keyring too. `gpg` gets them as a file (`--recipient-file`, or an extra `--keyring` for checking a signature).
+- **Order of keys:** keyring, WKD, Autocrypt, gossip. What the user chose comes before what came by mail.
+- **A header only counts** if there is exactly one, its address is the only one in From, and the message isn't in Junk or Drafts. Only what the specification calls the effective date moves a key forward, so old mail that is downloaded later doesn't replace a newer key.
+- **Gossip** (keys of the other recipients, inside encrypted mail) is only taken for addresses in To, Cc and Reply-To, and only used if there is nothing better. The composer asks before sending with such a key, or with one whose owner has since written without Autocrypt for more than 35 days.
+- **Encrypting signs as well,** as the specification asks. Without Autocrypt, `sign_by_default` still decides.
+- **Keys created by Tern have no passphrase:** the specification's setup messages expect that, and a passphrase the user never types is soon forgotten. The dialog says that a backup is needed.
+- **`gpg --quick-generate-key … default default never`** is the only way to get a signing key with an encryption subkey in one step; naming the algorithms leaves the subkey out.
+- **The setup code is shown once and stored nowhere.** Importing checks that the message is from and to the account itself, and the user types in the code, so a mail can't plant a key.
+
+## Hostile mail and broken servers
+
+- **Only a tagged OK is a success.** async-imap's helpers for SEARCH, FETCH, STORE and EXPUNGE end quietly at any tagged answer and when the connection breaks, which looked like an empty folder and removed the local copies. `tern-imap` reads the answers itself. In addition, an empty list of folders, or of messages in a folder that should have some, is an error.
+- **Nothing that only exists here is deleted:** a folder missing on the server stays while messages wait to be uploaded to it, and a sent message the server refuses to store stays in the local folder.
+- **A login failure stops the queue** without counting as a failure of what is queued.
+- **Time limits are for silence, not for duration:** a slow line may take hours for a large message.
+- **An upload is not repeated blindly:** if the connection broke during an earlier attempt, Tern looks for the Message-ID among the newest 100 messages first.
+- **Limits on nesting:** parentheses in IMAP answers (200), messages inside messages (200), HTML elements (500) and quotes (50). The parsers are recursive, or take time that grows with the square of the depth; a stack overflow can't be caught. HTML nested deeper is shown as text. `tern_core::headers::parse_message` replaces mail-parser's `parse` everywhere.
+- **Text from mail is never decoded twice,** and `mime::format_address` removes control characters as the last step: a name encoded twice could otherwise add header fields to a reply.
+- **Characters that reorder text** (U+202A–202E, U+2066–2069) and control characters are removed from subjects, names and file names, so `invoice\u202Efdp.exe` can't look like a PDF.
+- **Qt takes text for HTML if it looks like it:** labels with text from mail use `Qt::PlainText`; tooltips and message boxes go through `literal()`.
+- **`async_imap` never logs below `info`,** whatever `TERN_LOG` says: its trace output has the password.
+- **Data, state and cache directories are 0700.**
+
 ## Rendering policy (`tern-app::render`)
 
 - **ammonia keeps `<style>` and `style=`:** most HTML mail is unreadable

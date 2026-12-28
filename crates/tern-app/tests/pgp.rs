@@ -36,6 +36,7 @@ async fn roundtrip(gpg: &Gpg, key: &str, sign: bool, encrypt: bool) -> tern_app:
         from: Address { name: Some("Me".into()), email: "me@example.org".into() },
         key: Some(key),
         encrypt_subject: true,
+        autocrypt: None,
     };
     let draft = Draft {
         to: "me@example.org".into(),
@@ -81,8 +82,12 @@ async fn sign_encrypt_render() {
     assert_eq!(r.signature, SignatureState::Good, "{}", r.signature_text);
 
     // Tampering with a signed message is detected.
-    let sender =
-        Sender { from: Address { name: None, email: "me@example.org".into() }, key: Some(&fpr), encrypt_subject: true };
+    let sender = Sender {
+        from: Address { name: None, email: "me@example.org".into() },
+        key: Some(&fpr),
+        encrypt_subject: true,
+        autocrypt: None,
+    };
     let draft = Draft {
         to: "me@example.org".into(),
         subject: "s".into(),
@@ -110,6 +115,7 @@ async fn subject_protection() {
         from: Address { name: None, email: "me@example.org".into() },
         key: Some(&fpr),
         encrypt_subject: false,
+        autocrypt: None,
     };
     let mut draft = Draft {
         to: "me@example.org".into(),
@@ -276,6 +282,7 @@ async fn recipient_with_own_keyring_can_decrypt() {
             from: Address { name: Some("Alice".into()), email: alice.email.clone() },
             key: Some(&alice.fpr),
             encrypt_subject: true,
+            autocrypt: None,
         };
         let draft = Draft {
             to: format!("Bob <{}>", bob.email),

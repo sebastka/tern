@@ -3244,6 +3244,7 @@ dependencies = [
  "sha2",
  "tantivy",
  "tempfile",
+ "tern-autocrypt",
  "tern-config",
  "tern-core",
  "tern-imap",
@@ -3257,6 +3258,18 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "zbus",
+]
+
+[[package]]
+name = "tern-autocrypt"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "idna",
+ "mail-parser",
+ "rusqlite",
+ "tern-pgp",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3307,7 +3320,7 @@ dependencies = [
  "async-imap",
  "async-trait",
  "base64",
- "futures",
+ "jiff",
  "rustls",
  "rustls-native-certs",
  "tempfile",
@@ -3340,6 +3353,7 @@ dependencies = [
 name = "tern-pgp"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

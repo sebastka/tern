@@ -12,9 +12,13 @@ pub const OBJECT_PATH: &str = "/fr/karlsen/Tern";
 pub const INTERFACE: &str = "fr.karlsen.Tern1";
 
 /// Well-known bus name for a profile: `fr.karlsen.Tern.p_<profile>` with
-/// characters outside `[A-Za-z0-9_]` replaced.
+/// characters outside `[A-Za-z0-9]` as `_` and their code, so that no two
+/// profiles share a name.
 pub fn bus_name(profile: &str) -> String {
-    let safe: String = profile.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    let safe: String = profile
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("_{:x}_", u32::from(c)) })
+        .collect();
     format!("fr.karlsen.Tern.p_{safe}")
 }
 

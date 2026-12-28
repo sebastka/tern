@@ -408,20 +408,14 @@ impl JmapClient {
         let session = self.session().await?;
         let values = [("blobId", blob), ("name", "message.eml"), ("type", "message/rfc822")];
         let url = session.expand(&session.download, &values)?;
-        let mut response = self.exchange(Method::GET, &url, API_TIMEOUT, |r| r).await?;
+        let response = self.exchange(Method::GET, &url, API_TIMEOUT, |r| r).await?;
         if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
             return Ok(None);
         }
         if !response.status().is_success() {
             return Err(http_error(response).await);
         }
-        let mut raw = Vec::new();
-        while let Some(piece) =
-            timeout(READ_TIMEOUT, response.chunk()).await.map_err(|_| stalled())?.map_err(connection)?
-        {
-            raw.extend_from_slice(&piece);
-        }
-        Ok(Some(raw))
+        Ok(Some(read_body(response, MAX_MESSAGE).await?))
     }
 
     /// Open the event source (RFC 8620 §7.3); `None` if there is none.
@@ -445,6 +439,11 @@ impl JmapClient {
         }))
     }
 }
+
+/// Uncompressed JSON answers.
+const MAX_JSON: usize = 256 << 20;
+/// More than any server accepts.
+const MAX_MESSAGE: usize = 512 << 20;
 
 struct Events {
     response: Response,
@@ -512,15 +511,27 @@ impl Watcher {
     }
 }
 
+/// The body, uncompressed: a small answer can become any size.
+async fn read_body(mut response: Response, max: usize) -> BackendResult<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(piece) = timeout(READ_TIMEOUT, response.chunk()).await.map_err(|_| stalled())?.map_err(connection)? {
+        if body.len() + piece.len() > max {
+            return Err(BackendError::Protocol(format!("the server's answer is larger than {} MB", max >> 20)));
+        }
+        body.extend_from_slice(&piece);
+    }
+    Ok(body)
+}
+
 async fn read_json(response: Response) -> BackendResult<Value> {
-    let body = timeout(API_TIMEOUT, response.bytes()).await.map_err(|_| stalled())?.map_err(connection)?;
+    let body = read_body(response, MAX_JSON).await?;
     serde_json::from_slice(&body).map_err(|e| BackendError::Protocol(format!("this is not a JMAP server: {e}")))
 }
 
 /// Explain an answer that isn't a success.
 async fn http_error(response: Response) -> BackendError {
     let status = response.status();
-    let body = timeout(READ_TIMEOUT, response.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
+    let body = read_body(response, 1 << 20).await.unwrap_or_default();
     // Problem details (RFC 7807); other bodies are web pages.
     let v: Value = serde_json::from_slice(&body).unwrap_or_default();
     let detail = v["detail"].as_str().or(v["title"].as_str()).unwrap_or_default();

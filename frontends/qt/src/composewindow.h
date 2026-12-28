@@ -55,8 +55,8 @@ private:
     void addAttachment(const QString &path);
     void addAttachments();
     void accountChanged();
-    // Follow `encrypt_when_possible`: Encrypt on when every recipient has a
-    // key, until the user toggles it. The tooltip names those without one.
+    // Encrypt on when the core says so for these recipients, until the user
+    // toggles it. The tooltip names those without a key.
     void checkRecipientKeys();
     // The text differs from the template (signature, quote).
     bool bodyModified() const { return body() != m_initialBody; }
@@ -106,7 +106,13 @@ private:
     QAction *m_methodAction = nullptr;
     QTimer *m_keyCheck = nullptr;   // debounces recipient key checks
     bool m_encryptTouched = false;  // the user toggled Encrypt: leave it alone
-    bool m_encryptWhenPossible = false;
+    bool m_signTouched = false;     // same for Sign
+    // Autocrypt is on: Encrypt also turns Sign on.
+    bool m_autocrypt = false;
+    bool m_signByAutocrypt = false;
+    void followEncrypt();
+    // Recipients who may be unable to read an encrypted message.
+    QStringList m_unsure;
     bool smime() const;
     // Show what the account can do; `smime`: the method to select if it has both.
     void setAccountKeys(bool smime);

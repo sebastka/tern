@@ -32,6 +32,12 @@ inline rust::String rs(const QString &s)
     const QByteArray utf8 = s.toUtf8();
     return rust::String(utf8.constData(), static_cast<std::size_t>(utf8.size()));
 }
+/// Text from mail or a server for tooltips and message boxes: these would
+/// otherwise take it for HTML if it looks like it.
+inline QString literal(const QString &s)
+{
+    return QStringLiteral("<qt>%1</qt>").arg(s.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>")));
+}
 QStringList qsl(const rust::Vec<rust::String> &v);
 
 // Keys are cheap to copy and are used as values in the UI.
@@ -74,6 +80,7 @@ Q_SIGNALS:
     void draftSaved(quint64 request, const QString &error, const tern::Key &message);
     void sendResult(bool ok, const QString &text);
     void sieveReply(std::shared_ptr<tern::ffi::SieveReply> reply);
+    void autocryptReply(std::shared_ptr<tern::ffi::AutocryptReply> reply);
     void error(const QString &text);
     // Open this address in the user's browser.
     void openUrl(const QString &url);
