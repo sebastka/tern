@@ -1,0 +1,26 @@
+{
+  "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+  "methodCalls": [
+    ["x:Domain/set", {"create": {"dom": {"name": "example.org", "dkimManagement": {"@type": "Manual"}, "reportAddressUri": null}}}, "domain"],
+    ["x:SystemSettings/set", {"update": {"singleton": {"defaultHostname": "mail.example.org", "defaultDomainId": "#dom"}}}, "system"],
+    ["x:NetworkListener/set", {"create": {"http": {"name": "http", "protocol": "http", "bind": {"0.0.0.0:8080": true}, "useTls": false}}}, "listener"],
+    ["x:Tracer/set", {"create": {"stdout": {"@type": "Stdout", "level": "info", "ansi": false}}}, "tracer"],
+    ["x:Asn/set", {"update": {"singleton": {"@type": "Resource", "asnUrls": {}, "geoUrls": {}, "refreshInterval": 31536000000}}}, "asn"],
+    ["x:SpamSettings/set", {"update": {"singleton": {"enable": false, "spamFilterRulesUrl": null}}}, "spam"],
+    ["x:Security/set", {"update": {"singleton": {"abuseBanRate": null, "authBanRate": null, "loiterBanRate": null, "scanBanRate": null, "scanBanPaths": {}}}}, "ban"],
+    ["x:Http/set", {"update": {"singleton": {"rateLimitAuthenticated": null, "rateLimitAnonymous": null}}}, "http"],
+    ["x:Jmap/set", {"update": {"singleton": {"maxConcurrentRequests": 100, "maxConcurrentUploads": 100, "maxUploadCount": 1000000, "uploadQuota": 1000000000, "eventSourceThrottle": 100}}}, "jmap"],
+    ["x:MtaInboundThrottle/set", {"create": {"none": {"description": "Replaces the default throttles", "enable": false, "key": {"remoteIp": true}, "rate": {"count": 1000000, "period": 1000}}}}, "throttle"],
+    ["x:MtaRoute/set", {"create": {
+      "local": {"@type": "Local", "name": "local"},
+      "mailpit": {"@type": "Relay", "name": "mailpit", "host": "mailpit", "port": 1025}
+    }}, "routes"],
+    ["x:MtaOutboundStrategy/set", {"update": {"singleton": {"route": {"match": {"0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"}}, "else": "'mailpit'"}}}}, "strategy"],
+    ["x:Application/query", {}, "apps"],
+    ["x:Application/set", {
+      "create": {"none": {"description": "Replaces the web interface", "enable": false, "resourceUrl": "file:///dev/null", "urlPrefix": {"/none": true}}},
+      "#destroy": {"resultOf": "apps", "name": "x:Application/query", "path": "/ids"}
+    }, "app"],
+    ["x:Account/set", {"create": {"@USERS@": {}}}, "users"]
+  ]
+}

@@ -3,6 +3,8 @@
 # IMAP: 127.0.0.1:31143 (plain/STARTTLS), 31993 (TLS, self-signed)
 #       any username, password "pass"
 # ManageSieve: 127.0.0.1:34190 (plain/STARTTLS), same users
+# JMAP: http://127.0.0.1:18080 (Stalwart), users jmap1@example.org to
+#       jmap32@example.org, password "pass"; other recipients go to Mailpit
 # SMTP: 127.0.0.1:1025 (Mailpit, accepts any credentials); web UI on :8025
 ---
 name: tern-testenv
@@ -17,6 +19,24 @@ services:
       - 127.0.0.1:34190:34190
     volumes:
       - ./dovecot/tern-test.conf:/etc/dovecot/conf.d/tern-test.conf:ro
+  stalwart:
+    image: docker.io/stalwartlabs/stalwart:v1.3.2-alpine@sha256:da1f6745d026202e26430888ea340fe6323933028dc27916f92f245ce3197180
+    entrypoint: [sh, /etc/stalwart/entrypoint.sh]
+    environment:
+      # Nothing listens there: keeps Stalwart from downloading its web interface.
+      HTTPS_PROXY: http://127.0.0.1:9
+      JMAP_USERS: "32"
+      STALWART_PUBLIC_URL: http://127.0.0.1:18080
+    ports:
+      - 127.0.0.1:18080:8080
+    volumes:
+      - ./stalwart:/etc/stalwart:ro
+    tmpfs:
+      - /var/lib/stalwart:mode=1777
+    healthcheck:
+      test: [CMD, curl, -fsS, -o, /dev/null, http://127.0.0.1:8080/healthz/live]
+      start_period: 60s
+      start_interval: 500ms
   mailpit:
     image: docker.io/axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
     environment:

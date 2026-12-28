@@ -1,4 +1,4 @@
-// Folder tree: one root per account, real IMAP hierarchy below (§10).
+// Folder tree: one root per account, real server hierarchy below (§10).
 #pragma once
 
 #include "core.h"

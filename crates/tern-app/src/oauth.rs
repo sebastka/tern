@@ -154,7 +154,7 @@ impl OAuth {
     pub fn new(account: &Account, profile: &str) -> Option<Arc<Self>> {
         let config = account.config.oauth2.clone()?;
         let endpoints = config.endpoints();
-        let username = account.config.imap.username.clone();
+        let username = account.config.login_name().to_owned();
         let attributes = [
             ("service", "tern-oauth2"),
             ("profile", profile),

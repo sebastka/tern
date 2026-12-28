@@ -20,6 +20,7 @@ use async_imap::types::{Fetch, Flag};
 use async_imap::{Authenticator, Client, Session};
 use async_trait::async_trait;
 use futures::TryStreamExt;
+pub use tern_core::backend::TokenSource;
 use tern_core::backend::{BackendError, BackendResult, MailBackend, WaitOutcome};
 use tern_core::model::*;
 use tokio::io::AsyncWriteExt;
@@ -36,14 +37,6 @@ pub enum Security {
     StartTls,
     /// Only for local test servers (enforced by config validation).
     Plaintext,
-}
-
-/// Gives out OAuth 2.0 access tokens. They expire within hours, so every
-/// connection asks for one.
-#[async_trait]
-pub trait TokenSource: Send + Sync {
-    /// A valid token; `rejected` is one the server just refused.
-    async fn token(&self, rejected: Option<&str>) -> BackendResult<String>;
 }
 
 #[derive(Clone)]

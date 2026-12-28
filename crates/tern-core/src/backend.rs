@@ -1,8 +1,8 @@
 //! The protocol abstraction the sync engine drives (ARCHITECTURE.md §4, §12).
 //!
 //! Folders are addressed by their server-side name and messages by a 32-bit
-//! UID within a folder. A future JMAP backend will map its string ids onto
-//! this through a small id table (see DECISIONS.md).
+//! UID within a folder. The JMAP backend maps its string ids onto this
+//! through a small table of its own (see DECISIONS.md).
 
 use std::time::Duration;
 
@@ -33,6 +33,14 @@ impl BackendError {
 }
 
 pub type BackendResult<T> = std::result::Result<T, BackendError>;
+
+/// Gives out OAuth 2.0 access tokens. They expire within hours, so every
+/// connection asks for one.
+#[async_trait]
+pub trait TokenSource: Send + Sync {
+    /// A valid token; `rejected` is one the server just refused.
+    async fn token(&self, rejected: Option<&str>) -> BackendResult<String>;
+}
 
 /// What happened while waiting for changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

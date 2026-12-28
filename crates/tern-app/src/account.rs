@@ -1,26 +1,28 @@
 //! Per-account runtime: local store, outbox and the background tasks that
 //! sync with the server (ARCHITECTURE.md §9).
 //!
-//! * One **worker** task owns the main IMAP connection and serializes all
+//! * One **worker** task owns the main server connection and serializes all
 //!   server work: replaying queued ops, syncing folders, downloading bodies,
 //!   sending the outbox. It runs on requests and on the poll interval.
 //! * One **IDLE** task per watched folder (INBOX plus `sync.idle_folders`)
-//!   holds its own connection and only wakes the worker.
+//!   holds its own connection and only wakes the worker. JMAP needs a single
+//!   one: its events cover the whole account.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tern_config::secrets::SecretError;
 use tern_config::{Account, PasswordSource, Profile, TlsMode};
-use tern_core::backend::{BackendError, MailBackend, WaitOutcome};
+use tern_core::backend::{BackendError, BackendResult, MailBackend, WaitOutcome};
 use tern_core::blobs::BlobStore;
 use tern_core::store::Store;
 use tern_core::sync::{SyncContext, SyncEvent, SyncPhase};
 use tern_core::{Flags, Folder, FolderRole, MessageId, ops};
 use tern_imap::{Credentials, ImapBackend, ImapSettings, Security, TokenSource};
+use tern_jmap::{JmapBackend, JmapClient, JmapSettings, Login, Outgoing, Watcher};
 use tern_smtp::{Outbox, SendError};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -37,6 +39,8 @@ use crate::types::{AccountState, MessageKey};
 pub enum Request {
     /// Full sync: replay, folder list, all folders, bodies, outbox.
     Sync,
+    /// Sync what changed: the server announced something, not saying where.
+    Changes,
     /// Replay queued offline ops soon.
     Replay,
     /// Sync one folder (by server name), e.g. after IDLE reported changes.
@@ -211,7 +215,17 @@ pub fn start(
     });
     let indexer = rt.spawn(update_index(acc.clone(), hub.clone()));
     acc.tasks.lock().expect("fresh mutex").push(indexer);
-    let worker = Worker { acc: acc.clone(), hub, rx, idle: BTreeSet::new(), rt: rt.clone() };
+    let table = dir.join("jmap.sqlite");
+    let worker = Worker {
+        acc: acc.clone(),
+        hub,
+        rx,
+        idle: BTreeSet::new(),
+        rt: rt.clone(),
+        jmap: None,
+        table,
+        changes_again: false,
+    };
     let handle = rt.spawn(worker.run());
     acc.tasks.lock().expect("fresh mutex").push(handle);
     // Blob GC after things settled; unreferenced blobs older than a week.
@@ -293,6 +307,36 @@ struct Worker {
     /// Folders with an IDLE task.
     idle: BTreeSet<String>,
     rt: tokio::runtime::Handle,
+    /// With `[jmap]`, once the password is known.
+    jmap: Option<JmapClient>,
+    /// Message numbers of a JMAP account.
+    table: PathBuf,
+    /// The server announced changes while a sync was running.
+    changes_again: bool,
+}
+
+/// A connection that reports changes.
+enum Watch {
+    /// In this folder.
+    Imap(Box<ImapBackend>, String),
+    /// Anywhere in the account.
+    Jmap(Box<Watcher>),
+}
+
+impl Watch {
+    async fn wait(&mut self, limit: Duration) -> BackendResult<WaitOutcome> {
+        match self {
+            Self::Imap(b, folder) => b.wait_for_changes(folder, limit).await,
+            Self::Jmap(w) => w.wait(limit).await,
+        }
+    }
+}
+
+/// How mail leaves.
+enum Submitter {
+    /// And the password or token it uses.
+    Smtp(Box<tern_smtp::Sender>, String),
+    Jmap(JmapClient),
 }
 
 /// Why a run failed, deciding the retry policy.
@@ -339,7 +383,7 @@ impl Worker {
         let poll = Duration::from_secs(self.acc.config.config.sync.poll_interval_secs);
         let mut next_poll = Instant::now();
         let mut backoff = MIN_BACKOFF;
-        let mut backend: Option<ImapBackend> = None;
+        let mut backend: Option<Box<dyn MailBackend>> = None;
         // Outgoing mail queued while the app was closed.
         let _ = self.acc.tx.send(Request::Outbox);
         loop {
@@ -377,6 +421,7 @@ impl Worker {
                     self.status(if self.acc.oauth.is_some() { AccountState::SignIn } else { AccountState::Error }, m);
                     self.acc.forget_passwords().await;
                     backend = None;
+                    self.jmap = None;
                     next_poll = Instant::now() + Duration::from_secs(3600);
                 }
                 Err(Failure::Other(m)) => {
@@ -388,8 +433,46 @@ impl Worker {
         }
     }
 
+    async fn connect(&mut self) -> Result<Box<dyn MailBackend>, Failure> {
+        if self.acc.config.config.jmap.is_some() {
+            let client = self.jmap_client().await?;
+            return Ok(Box::new(JmapBackend::new(client, &self.table)?));
+        }
+        Ok(Box::new(ImapBackend::new(self.imap_settings().await?)))
+    }
+
+    /// The JMAP server; everything about it shares one client.
+    async fn jmap_client(&mut self) -> Result<JmapClient, Failure> {
+        if let Some(c) = &self.jmap {
+            return Ok(c.clone());
+        }
+        let config = &self.acc.config.config;
+        let Some(c) = &config.jmap else {
+            return Err(Failure::NeedsUser("no JMAP server configured".into()));
+        };
+        let secret = match c.password.as_ref().or(c.token.as_ref()) {
+            Some(s) => Some(
+                self.acc.password(s).await.map_err(|e| Failure::NeedsUser(format!("JMAP password or token: {e}")))?,
+            ),
+            None => None,
+        };
+        let login = match (secret, &self.acc.oauth) {
+            (Some(password), _) if c.password.is_some() => {
+                Login::Password { username: config.login_name().to_owned(), password }
+            }
+            (Some(token), _) => Login::Token(token),
+            (None, Some(oauth)) => Login::OAuth(Arc::new(Source(oauth.clone()))),
+            (None, None) => return Err(Failure::NeedsUser("no JMAP password configured".into())),
+        };
+        let client = JmapClient::new(JmapSettings { url: c.url.clone(), login, tls: tern_imap::tls_config() })?;
+        self.jmap = Some(client.clone());
+        Ok(client)
+    }
+
     async fn imap_settings(&mut self) -> Result<ImapSettings, Failure> {
-        let c = &self.acc.config.config.imap;
+        let Some(c) = &self.acc.config.config.imap else {
+            return Err(Failure::NeedsUser("no IMAP server configured".into()));
+        };
         let credentials = match (&c.password, &self.acc.oauth) {
             (None, Some(oauth)) => Credentials::OAuth(Arc::new(Source(oauth.clone()))),
             (None, None) => return Err(Failure::NeedsUser("no IMAP password configured".into())),
@@ -409,7 +492,9 @@ impl Worker {
 
     /// `rejected`: the access token the server just refused.
     async fn smtp_settings(&mut self, rejected: Option<&str>) -> Result<tern_smtp::SmtpSettings, Failure> {
-        let c = &self.acc.config.config.smtp;
+        let Some(c) = &self.acc.config.config.smtp else {
+            return Err(Failure::NeedsUser("no SMTP server configured".into()));
+        };
         let settings = |password: String, oauth: bool| tern_smtp::SmtpSettings {
             host: c.host.clone(),
             port: c.effective_port(),
@@ -446,10 +531,14 @@ impl Worker {
         }
     }
 
-    async fn handle(&mut self, backend: &mut Option<ImapBackend>, reqs: BTreeSet<Request>) -> Result<(), Failure> {
+    async fn handle(
+        &mut self,
+        backend: &mut Option<Box<dyn MailBackend>>,
+        reqs: BTreeSet<Request>,
+    ) -> Result<(), Failure> {
         let full = reqs.contains(&Request::Sync);
-        // Sending doesn't need IMAP; do it first so mail leaves even when
-        // IMAP is down. SMTP problems are reported but don't stop the sync.
+        // Sending doesn't need the backend; do it first so mail leaves even when
+        // IMAP is down. Its problems are reported but don't stop the sync.
         if full || reqs.contains(&Request::Outbox) {
             self.flush_outbox().await;
         }
@@ -461,10 +550,9 @@ impl Worker {
             if full {
                 self.status(AccountState::Connecting, "");
             }
-            let settings = self.imap_settings().await?;
-            *backend = Some(ImapBackend::new(settings));
+            *backend = Some(self.connect().await?);
         }
-        let b = backend.as_mut().expect("set above");
+        let b = backend.as_mut().expect("set above").as_mut();
         if full {
             self.status(AccountState::Syncing, "");
         }
@@ -476,17 +564,20 @@ impl Worker {
                 _ => {}
             }
         }
-        if full {
+        if full || reqs.contains(&Request::Changes) {
             self.full_sync(b).await?;
         }
         // Again after a full sync: there may be new folders to watch.
         if b.caps().idle && (full || self.idle.is_empty()) {
             self.start_idle().await?;
         }
+        if std::mem::take(&mut self.changes_again) {
+            let _ = self.acc.tx.send(Request::Changes);
+        }
         Ok(())
     }
 
-    async fn replay(&mut self, b: &mut ImapBackend) -> Result<(), Failure> {
+    async fn replay(&mut self, b: &mut dyn MailBackend) -> Result<(), Failure> {
         let mut report = ops::ReplayReport::default();
         let result = ops::replay(&self.acc.store, &self.acc.blobs, b, &mut report).await;
         for d in &report.dropped {
@@ -506,7 +597,7 @@ impl Worker {
 
     /// Handle requests that arrived during a long sync, so user actions
     /// don't wait for the initial download to finish.
-    async fn interleave(&mut self, b: &mut ImapBackend) -> Result<(), Failure> {
+    async fn interleave(&mut self, b: &mut dyn MailBackend) -> Result<(), Failure> {
         let mut pending = BTreeSet::new();
         while let Ok(r) = self.rx.try_recv() {
             pending.insert(r);
@@ -520,13 +611,15 @@ impl Worker {
                 Request::Body(id) => self.fetch_body(b, id).await?,
                 Request::Folder(name) => self.sync_one(b, &name).await?,
                 Request::Outbox => self.flush_outbox().await,
+                // This sync may be past the folder: once more afterwards.
+                Request::Changes => self.changes_again = true,
                 Request::Sync | Request::Replay => {}
             }
         }
         Ok(())
     }
 
-    async fn full_sync(&mut self, b: &mut ImapBackend) -> Result<(), Failure> {
+    async fn full_sync(&mut self, b: &mut dyn MailBackend) -> Result<(), Failure> {
         let events = self.events();
         let acc = self.acc.clone();
         let exclude = move |f: &Folder| acc.excludes(f);
@@ -553,7 +646,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn sync_one(&mut self, b: &mut ImapBackend, name: &str) -> Result<(), Failure> {
+    async fn sync_one(&mut self, b: &mut dyn MailBackend, name: &str) -> Result<(), Failure> {
         let Some(folder) = self.acc.store.folder_by_name(name)? else { return Ok(()) };
         if self.acc.excludes(&folder) {
             return Ok(());
@@ -565,7 +658,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn fetch_body(&mut self, b: &mut ImapBackend, id: MessageId) -> Result<(), Failure> {
+    async fn fetch_body(&mut self, b: &mut dyn MailBackend, id: MessageId) -> Result<(), Failure> {
         let Some(m) = self.acc.store.message(id)? else { return Ok(()) };
         let (Some(uid), None) = (m.uid, &m.blob) else {
             self.hub.body_ready(MessageKey { account: self.acc.id.clone(), id });
@@ -597,14 +690,14 @@ impl Worker {
         if items.is_empty() {
             return;
         }
-        let (mut sender, token) = match self.sender(None).await {
+        let mut submitter = match self.submitter(None).await {
             Ok(s) => s,
             Err(m) => {
                 self.hub.sent(false, format!("Mail not sent yet: {m}"));
                 return;
             }
         };
-        let mut token = Some(token);
+        let mut renewed = false;
         for mut item in items {
             let raw = match self.acc.outbox.message(&item.id) {
                 Ok(r) => r,
@@ -613,15 +706,17 @@ impl Worker {
                     continue;
                 }
             };
-            let mut result = sender.send(&item.meta.from, &item.meta.recipients, &raw).await;
+            let mut result = self.submit(&submitter, &item.meta, &raw).await;
             // Tokens can be revoked before they expire: once more with a new one.
             if matches!(result, Err(SendError::TokenRefused(_)))
-                && let Some(refused) = token.take()
+                && !renewed
+                && let Submitter::Smtp(_, refused) = &submitter
             {
-                match self.sender(Some(&refused)).await {
-                    Ok((s, _)) => {
-                        sender = s;
-                        result = sender.send(&item.meta.from, &item.meta.recipients, &raw).await;
+                renewed = true;
+                match self.submitter(Some(refused)).await {
+                    Ok(s) => {
+                        submitter = s;
+                        result = self.submit(&submitter, &item.meta, &raw).await;
                     }
                     Err(m) => result = Err(SendError::Transient(m)),
                 }
@@ -667,12 +762,42 @@ impl Worker {
         }
     }
 
-    /// An SMTP sender and the password or token it uses.
-    async fn sender(&mut self, rejected: Option<&str>) -> Result<(tern_smtp::Sender, String), String> {
-        let s = self.smtp_settings(rejected).await.map_err(|f| match f {
+    /// `rejected`: the access token the SMTP server just refused.
+    async fn submitter(&mut self, rejected: Option<&str>) -> Result<Submitter, String> {
+        let text = |f| match f {
             Failure::NeedsUser(m) | Failure::Offline(m) | Failure::Other(m) => m,
-        })?;
-        Ok((tern_smtp::Sender::new(&s).map_err(|e| e.to_string())?, s.password))
+        };
+        if self.acc.config.config.smtp.is_none() {
+            return self.jmap_client().await.map(Submitter::Jmap).map_err(text);
+        }
+        let s = self.smtp_settings(rejected).await.map_err(text)?;
+        Ok(Submitter::Smtp(Box::new(tern_smtp::Sender::new(&s).map_err(|e| e.to_string())?), s.password))
+    }
+
+    async fn submit(&self, submitter: &Submitter, meta: &tern_smtp::OutboxMeta, raw: &[u8]) -> Result<(), SendError> {
+        let client = match submitter {
+            Submitter::Smtp(sender, _) => return sender.send(&meta.from, &meta.recipients, raw).await,
+            Submitter::Jmap(client) => client,
+        };
+        let sent_folder = self.acc.sent_folder_name().map_err(|e| SendError::Transient(e.to_string()))?;
+        let message = Outgoing {
+            from: &meta.from,
+            recipients: &meta.recipients,
+            raw,
+            sent_folder: sent_folder.as_deref(),
+            retry: meta.attempts > 0,
+        };
+        match client.submit(message).await {
+            // Show the copy, even if the server announces nothing.
+            Ok(folder) => {
+                if folder.is_some() {
+                    let _ = self.acc.tx.send(Request::Changes);
+                }
+                Ok(())
+            }
+            Err(BackendError::Refused(m)) => Err(SendError::Permanent(m)),
+            Err(e) => Err(SendError::Transient(e.to_string())),
+        }
     }
 
     /// Open a message the server rejected in a composer again. False if that
@@ -716,6 +841,13 @@ impl Worker {
     /// Watch INBOX and the folders matching `idle_folders`, as far as they
     /// aren't watched yet.
     async fn start_idle(&mut self) -> Result<(), Failure> {
+        if self.acc.config.config.jmap.is_some() {
+            if self.idle.insert(String::new()) {
+                let watcher = Watcher::new(self.jmap_client().await?);
+                self.watch("all folders".into(), Watch::Jmap(Box::new(watcher)), Request::Changes);
+            }
+            return Ok(());
+        }
         // These connections are silent; compression would only cost memory.
         let settings = ImapSettings { compress: false, ..self.imap_settings().await? };
         let sync = &self.acc.config.config.sync;
@@ -735,36 +867,40 @@ impl Worker {
                 break;
             }
             self.idle.insert(folder.clone());
-            let settings = settings.clone();
-            let tx = self.acc.tx.clone();
-            let account = self.acc.id.clone();
-            let mut sign_ins = self.acc.oauth.as_ref().map(|o| o.sign_ins());
-            let handle = self.rt.spawn(async move {
-                let mut b = ImapBackend::new(settings);
-                loop {
-                    match b.wait_for_changes(&folder, Duration::from_secs(25 * 60)).await {
-                        Ok(WaitOutcome::Changed) => {
-                            if tx.send(Request::Folder(folder.clone())).is_err() {
-                                return;
-                            }
-                        }
-                        Ok(WaitOutcome::Timeout) => {}
-                        Err(BackendError::Auth(_)) => {
-                            // Go on once the user has signed in again.
-                            let Some(s) = &mut sign_ins else { return };
-                            if s.changed().await.is_err() {
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            info!(%account, %folder, "IDLE interrupted: {e}");
-                            tokio::time::sleep(Duration::from_secs(60)).await;
-                        }
-                    }
-                }
-            });
-            self.acc.tasks.lock().unwrap_or_else(|p| p.into_inner()).push(handle);
+            let backend = Box::new(ImapBackend::new(settings.clone()));
+            self.watch(folder.clone(), Watch::Imap(backend, folder.clone()), Request::Folder(folder));
         }
         Ok(())
+    }
+
+    /// Make `request` whenever `watch` reports changes.
+    fn watch(&self, what: String, mut watch: Watch, request: Request) {
+        let tx = self.acc.tx.clone();
+        let account = self.acc.id.clone();
+        let mut sign_ins = self.acc.oauth.as_ref().map(|o| o.sign_ins());
+        let handle = self.rt.spawn(async move {
+            loop {
+                match watch.wait(Duration::from_secs(25 * 60)).await {
+                    Ok(WaitOutcome::Changed) => {
+                        if tx.send(request.clone()).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(WaitOutcome::Timeout) => {}
+                    Err(BackendError::Auth(_)) => {
+                        // Go on once the user has signed in again.
+                        let Some(s) = &mut sign_ins else { return };
+                        if s.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        info!(%account, watching = %what, "interrupted: {e}");
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                }
+            }
+        });
+        self.acc.tasks.lock().unwrap_or_else(|p| p.into_inner()).push(handle);
     }
 }

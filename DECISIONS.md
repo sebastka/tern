@@ -19,14 +19,14 @@ the implementation deliberately does less than the architecture describes
   CMake, Ninja, Corrosion, Qt and libcanberra; the CMake build and
   `cargo test` run in it.
 - **Test servers**: `testenv/compose.yaml` runs Dovecot 2.4 (IMAP, with
-  every extension we use) and Mailpit (SMTP sink) on loopback. Integration
-  tests are skipped unless `TERN_TEST_IMAP` / `TERN_TEST_SMTP` /
+  every extension we use), Stalwart (JMAP) and Mailpit (SMTP sink) on loopback. Integration
+  tests are skipped unless `TERN_TEST_IMAP` / `TERN_TEST_JMAP` / `TERN_TEST_SMTP` /
   `TERN_TEST_SIEVE` / `TERN_TEST_MAILPIT_API` are set, so `cargo test` works anywhere.
 
 - **GitHub (public repo, `sebastka/tern`):**
   - **CI** (`ci.yaml`) on every push to master and every PR:
     - fmt, clippy `-D warnings` and all tests, including the live
-      Dovecot/Mailpit and gpg tests, natively on x86_64 and arm64 runners
+      Dovecot/Stalwart/Mailpit and gpg tests, natively on x86_64 and arm64 runners
     - an MSRV check (`cargo check` with `rust-version`)
     - the Qt build (Debug, warnings as errors) in the flake's dev shell
     - `nix build` and `nix flake check` on x86_64 and aarch64; on master
@@ -211,6 +211,19 @@ the implementation deliberately does less than the architecture describes
   - Scripts and SASL answers are sent as literals. Quoted strings end at 1024 bytes, and access tokens can be longer.
   - A script that isn't UTF-8 can't be opened, because saving it would damage it.
 
+## JMAP backend (`tern-jmap`)
+
+- **Requests are written by hand** on top of `reqwest` and `serde_json`, instead of with the `jmap-client` crate: about ten methods are needed, several of them in one request with references between them, and the login must only go to addresses Tern has checked. HTTP/1.1 only; `ureq`, which fetches avatars, can't be interrupted while it waits for events.
+- **Message numbers (`mirror.rs`):** `jmap.sqlite` maps message ids to UIDs per mailbox. It is a file of its own, not a part of `store.sqlite`, so the store stays the same for both protocols. A lost, damaged or foreign table (other server or account) gives the mailboxes new random UIDVALIDITYs, which makes the engine index them again.
+- **One request per sync when nothing happened:** `Email/changes`, the messages it names and the mailbox list travel together. The answer updates the change counters of the mailboxes concerned, and the engine skips the others.
+- **First sync:** the state is asked for before the list, so changes during the listing aren't missed. The list is paged by the last message (`anchor`), not by position, because positions shift when messages are deleted. When the server can't tell what changed since the last time, everything is listed and compared; the numbers stay. A known id with another size or arrival time is another message (a server that was set up anew starts its ids over) and gets a new number.
+- **Deleting** looks at which mailboxes the message is in now and only then takes it out or destroys it, on the condition that nothing changed in between (`ifInState`). Otherwise a message just moved by another client could be destroyed.
+- **Sending** imports the message as a draft and submits it in the same request; the server moves it to Sent once it accepted it. A copy therefore never looks sent when it wasn't. When an attempt fails without an answer, the next one first looks for the message among the newest in Sent and Drafts, so it isn't sent twice. (Stalwart doesn't find Message-IDs through searches and doesn't say so.)
+- **Addresses from the server** (session, API, uploads, downloads, events, redirects) must be `https://`. `http://` is only accepted on loopback, and only if the configured address is, too.
+- **Names:** `/` separates folder levels; a `/` inside a JMAP mailbox name is shown as `∕` (U+2215).
+- **Not used:** server-side threads (Tern threads by itself, the same way for both protocols), WebSocket, Sieve over JMAP (RFC 9661), and other accounts shared with the user.
+- **Limitation:** a server restored from a backup may accept a state it never gave out and answer that nothing changed. Deleting `jmap.sqlite` while Tern is closed makes it start over.
+
 ## Sending (`tern-smtp`)
 
 - **Hand-written MIME writer** instead of `mail-builder`: PGP/MIME needs
@@ -344,7 +357,7 @@ the implementation deliberately does less than the architecture describes
   `mailto:` handling from other applications.
 
 - **Server filters (`sieve.rs`):** every action opens a connection of its own, since the editor may stay open for hours. ManageSieve has no versions, so before saving, the script on the server is compared with the one that was opened; if it differs, the user decides.
-- **Passwords** are kept per source for as long as they work, so IMAP, SMTP and Sieve with the same `password.command` ask once. A refused login forgets them.
+- **Passwords** are kept per source for as long as they work, so IMAP, JMAP, SMTP and Sieve with the same `password.command` ask once. A refused login forgets them.
 - **Snippets for cards (`snippet.rs`):** the first 200 characters, in a `snippets` table of the store, by blob. Only built while cards are on, newest first. The table is no change of the schema version: older versions ignore it, and it can be built again. Encrypted mail gets no snippet, not even after it was opened. New snippets arrive as `RowsChanged`, which repaints the rows without resetting the list.
 - **Week start:** only the frontend knows the locale and passes the day on (`set_week_start`). Qt takes it from `LC_TIME`: with `LANG=en_US` and `LC_TIME=fr_FR`, the week starts on Monday.
 - **Export (`tern-core::export`)** reads the store and nothing else, so it works without a configuration, and next to a running Tern (SQLite in WAL mode, one read transaction per account).
