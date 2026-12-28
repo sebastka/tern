@@ -1,5 +1,6 @@
 #include "delegates.h"
 
+#include "look.h"
 #include "messagelistmodel.h"
 
 #include <QApplication>
@@ -16,7 +17,7 @@ static QString badgeText(quint32 count) { return count > 9999 ? QStringLiteral("
 static QFont badgeFont(const QFont &base)
 {
     QFont f = base;
-    f.setBold(true);
+    f.setWeight(QFont::DemiBold);
     f.setPointSizeF(f.pointSizeF() * 0.85);
     return f;
 }
@@ -33,7 +34,16 @@ void BadgeDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option,
 {
     QStyleOptionViewItem opt(option);
     initStyleOption(&opt, index);
-    const quint32 count = index.data(m_countRole).toUInt();
+    look::contentOption(&opt);
+    const bool heading = !index.parent().isValid();
+    if (heading) {
+        // The account: a heading over its folders, near them.
+        opt.icon = {};
+        opt.features &= ~QStyleOptionViewItem::HasDecoration;
+        opt.rect.setTop(opt.rect.top() + headingSpace(index));
+        opt.palette.setColor(QPalette::Text, look::faint(opt.palette));
+    }
+    const quint32 count = heading ? 0 : index.data(m_countRole).toUInt();
     const QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
     if (count == 0) {
         style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
@@ -42,40 +52,60 @@ void BadgeDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option,
 
     // Leave room for the badge: the name is elided before it.
     const QSize badge = badgeSize(opt, count);
-    const int margin = 6;
+    const int margin = 12;
     const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, opt.widget);
     const int available = textRect.width() - badge.width() - 2 * margin;
     opt.text = opt.fontMetrics.elidedText(opt.text, Qt::ElideRight, qMax(0, available));
     style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
 
-    const QRect r(opt.rect.right() - margin - badge.width(), opt.rect.center().y() - badge.height() / 2 + 1,
-                  badge.width(), badge.height());
-    const bool selected = opt.state & QStyle::State_Selected;
+    const QRect r = QStyle::visualRect(opt.direction, opt.rect,
+                                       QRect(opt.rect.right() - margin - badge.width() + 1,
+                                             opt.rect.center().y() - badge.height() / 2 + 1, badge.width(),
+                                             badge.height()));
     const QPalette &pal = opt.palette;
-    // On a selected row the colors swap, so the badge stays visible.
-    const QColor bg = selected ? pal.color(QPalette::HighlightedText) : pal.color(QPalette::Highlight);
-    const QColor fg = selected ? pal.color(QPalette::Highlight) : pal.color(QPalette::HighlightedText);
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing);
     painter->setPen(Qt::NoPen);
-    painter->setBrush(bg);
+    painter->setBrush(pal.color(QPalette::Active, QPalette::Highlight));
     painter->drawRoundedRect(r, r.height() / 2.0, r.height() / 2.0);
-    painter->setPen(fg);
+    painter->setPen(pal.color(QPalette::Active, QPalette::HighlightedText));
     painter->setFont(badgeFont(opt.font));
     painter->drawText(r, Qt::AlignCenter, badgeText(count));
     painter->restore();
 }
 
+int BadgeDelegate::headingSpace(const QModelIndex &index) { return index.row() == 0 ? 2 : 14; }
+
 QSize BadgeDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const
 {
     QSize s = QStyledItemDelegate::sizeHint(option, index);
+    s.setHeight(qMax(s.height(), option.fontMetrics.height() + 11));
+    if (!index.parent().isValid())
+        s.rheight() += headingSpace(index);
     const quint32 count = index.data(m_countRole).toUInt();
     if (count > 0)
-        s.rwidth() += badgeSize(option, count).width() + 12;
+        s.rwidth() += badgeSize(option, count).width() + 24;
     return s;
 }
 
-static constexpr int CardMargin = 6;
+void TableDelegate::initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const
+{
+    QStyledItemDelegate::initStyleOption(option, index);
+    look::contentOption(option);
+    // After the palette is reset: the model's own text color.
+    if (const QVariant color = index.data(Qt::ForegroundRole); color.isValid())
+        option->palette.setColor(QPalette::Text, color.value<QColor>());
+}
+
+QSize TableDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const
+{
+    QSize s = QStyledItemDelegate::sizeHint(option, index);
+    s.setHeight(qMax(s.height(), option.fontMetrics.height() + 11));
+    return s;
+}
+
+static constexpr int CardMargin = 9;
+static constexpr int CardAvatar = 34;
 
 CardDelegate::CardDelegate(const MessageListModel *model, QObject *parent) : QStyledItemDelegate(parent), m_model(model)
 {
@@ -91,28 +121,23 @@ void CardDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, 
 {
     QStyleOptionViewItem opt(option);
     initStyleOption(&opt, index);
+    look::contentOption(&opt);
     const QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
     const Row *r = m_model->rowAt(index.row());
     if (!r) {
         // A section header sits right above its messages.
         opt.displayAlignment = Qt::AlignLeft | Qt::AlignBottom;
-        opt.rect.adjust(0, 0, 0, -CardMargin / 2);
+        opt.rect.adjust(CardMargin, 0, 0, -CardMargin / 2);
+        opt.palette.setColor(QPalette::Text, look::faint(opt.palette));
         style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
         return;
     }
 
-    // Selection and hover as the style draws them, then our own content.
-    style->drawPrimitive(QStyle::PE_PanelItemViewItem, &opt, painter, opt.widget);
-    const bool selected = opt.state & QStyle::State_Selected;
-    const auto group = !(opt.state & QStyle::State_Enabled) ? QPalette::Disabled
-                       : opt.state & QStyle::State_Active   ? QPalette::Active
-                                                            : QPalette::Inactive;
-    const QColor text = opt.palette.color(group, selected ? QPalette::HighlightedText : QPalette::Text);
-    QColor faint = selected ? text : opt.palette.color(group, QPalette::PlaceholderText);
-    if (selected)
-        faint.setAlphaF(0.75F);
+    const QColor text = opt.palette.color(QPalette::Text);
+    const QColor faint = look::faint(opt.palette);
     QFont font = option.font;
-    font.setBold(r->unread);
+    if (r->unread)
+        font.setWeight(QFont::DemiBold);
     const QFontMetrics fm(font);
     const QFontMetrics plain(option.font);
     const int lineHeight = plain.height();
@@ -122,7 +147,8 @@ void CardDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, 
     painter->setClipRect(opt.rect);
     const int icon = 16;
     QRect area = opt.rect.adjusted(CardMargin, CardMargin, -CardMargin, -CardMargin);
-    const int indent = icon + 4 + 12 * static_cast<int>(qMin<quint32>(r->depth, 12));
+    // [dot] (avatar) text. Replies are indented.
+    const int indent = icon + 2 + CardAvatar + 10 + 16 * static_cast<int>(qMin<quint32>(r->depth, 8));
     QRect top(area.left() + indent, area.top(), area.width() - indent, lineHeight);
     QRect bottom = top.translated(0, lineHeight + 2);
     // `rect` is laid out left to right; mirrored for right-to-left.
@@ -135,11 +161,14 @@ void CardDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, 
                           QFontMetrics(f).elidedText(s, Qt::ElideRight, rect.width()));
     };
     auto drawIcon = [&](const QRect &rect, const QIcon &i) {
-        i.paint(painter, QStyle::visualRect(opt.direction, opt.rect, rect), Qt::AlignCenter,
-                selected ? QIcon::Selected : QIcon::Normal);
+        i.paint(painter, QStyle::visualRect(opt.direction, opt.rect, rect), Qt::AlignCenter);
     };
 
-    drawIcon({top.left() - icon - 4, top.center().y() - icon / 2 + 1, icon, icon}, unreadDot(opt.palette, r->unread));
+    const QString sender = m_model->correspondent(*r);
+    const QRect face(top.left() - 10 - CardAvatar, opt.rect.center().y() - CardAvatar / 2 + 1, CardAvatar, CardAvatar);
+    drawIcon({face.left() - icon - 1, face.center().y() - icon / 2 + 1, icon, icon}, unreadDot(opt.palette, r->unread));
+    painter->drawPixmap(QStyle::visualRect(opt.direction, opt.rect, face).topLeft(),
+                        look::avatar(sender, sender, CardAvatar, painter->device()->devicePixelRatioF()));
 
     // First line, from the right: date, state icons, then the sender.
     const QString date = m_model->dateText(*r);
@@ -165,28 +194,19 @@ void CardDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, 
         state(QStringLiteral("mail-replied"), QStringLiteral("↩"));
     if (r->forwarded)
         state(QStringLiteral("mail-forwarded"), QStringLiteral("↪"));
-    QString sender = m_model->correspondent(*r);
-    if (r->threadSize > 1)
-        sender += QStringLiteral("  [%1]").arg(r->threadSize);
-    draw(top, Qt::AlignLeft, font, text, sender);
+    draw(top, Qt::AlignLeft, font, text,
+         r->threadSize > 1 ? QStringLiteral("%1  (%2)").arg(sender).arg(r->threadSize) : sender);
 
     // Second line: the subject takes what it needs, the text gets the rest.
     QString subject = r->subject.isEmpty() ? MessageListModel::tr("(no subject)") : r->subject;
     if (!r->folder.isEmpty())
         subject.prepend(r->folder + QStringLiteral(" › "));
-    const QColor subjectColor = r->flagged && !selected ? QColor(0xc0, 0x39, 0x2b) : text;
+    const QColor subjectColor = r->flagged ? look::flagged(opt.palette) : text;
     draw(bottom, Qt::AlignLeft, font, subjectColor, subject);
     const int used = fm.horizontalAdvance(subject) + 10;
     if (!r->snippet.isEmpty() && used + 40 < bottom.width())
         draw(bottom.adjusted(used, 0, 0, 0), Qt::AlignLeft, option.font, faint, r->snippet);
     painter->restore();
-
-    if (opt.state & QStyle::State_HasFocus) {
-        QStyleOptionFocusRect focus;
-        focus.QStyleOption::operator=(opt);
-        focus.backgroundColor = opt.palette.color(group, selected ? QPalette::Highlight : QPalette::Base);
-        style->drawPrimitive(QStyle::PE_FrameFocusRect, &focus, painter, opt.widget);
-    }
 }
 
 QIcon unreadDot(const QPalette &palette, bool unread)
@@ -203,11 +223,8 @@ QIcon unreadDot(const QPalette &palette, bool unread)
         }
         return none;
     }
-    const QColor color = palette.color(QPalette::Highlight);
-    // A ring in the base color keeps the dot visible on a selected row,
-    // whose background is the same accent color.
-    const QColor ring = palette.color(QPalette::Base);
-    const QString key = color.name() + ring.name();
+    const QColor color = palette.color(QPalette::Active, QPalette::Highlight);
+    const QString key = color.name();
     auto it = cache.find(key);
     if (it == cache.end()) {
         QPixmap pm(size * 2, size * 2); // drawn at 2x, crisp on HiDPI
@@ -215,9 +232,9 @@ QIcon unreadDot(const QPalette &palette, bool unread)
         pm.fill(Qt::transparent);
         QPainter p(&pm);
         p.setRenderHint(QPainter::Antialiasing);
-        p.setPen(QPen(ring, 1.5));
+        p.setPen(Qt::NoPen);
         p.setBrush(color);
-        p.drawEllipse(QRectF(size / 2.0 - 4.5, size / 2.0 - 4.5, 9, 9));
+        p.drawEllipse(QRectF(size / 2.0 - 4, size / 2.0 - 4, 8, 8));
         p.end();
         it = cache.insert(key, QIcon(pm));
     }

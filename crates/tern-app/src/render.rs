@@ -750,7 +750,7 @@ fn html_document(body: &str, allow_remote: bool) -> String {
 style-src 'unsafe-inline' tern-msg: data:{remote}; img-src tern-msg: data:{remote}; \
 font-src tern-msg: data:{remote}\">\
 <style>html{{color-scheme:light;background:#fff;color:#000}}\
-body{{margin:8px;font-family:sans-serif;overflow-wrap:break-word}}\
+body{{margin:12px 16px;font-family:sans-serif;overflow-wrap:break-word}}\
 img{{max-width:100%;height:auto}}\
 img[src*=\"tern-blocked\"]{{background:#eef0f2;border-radius:2px}}\
 img[src*=\"tern-blocked\"]:not([height]){{aspect-ratio:1;max-height:4em}}\
@@ -791,9 +791,11 @@ pub fn text_document(text: &str) -> String {
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">\
-<style>:root{{color-scheme:light dark}}body{{margin:8px auto;padding:0 12px;max-width:82ch}}\
-pre{{white-space:pre-wrap;overflow-wrap:anywhere;font-family:monospace;font-size:10pt;margin:0}}\
-.q1{{color:#2a6fb0}}.q2{{color:#3c8c3c}}.q3{{color:#9c6b1d}}</style>\
+<style>:root{{color-scheme:light dark}}body{{margin:12px 16px;max-width:82ch}}\
+pre{{white-space:pre-wrap;overflow-wrap:anywhere;font-family:monospace;font-size:10pt;line-height:1.45;margin:0}}\
+a{{color:light-dark(#1f6fb5,#6cb2f0)}}\
+.q1{{color:light-dark(#2a6fb0,#7ab4ea)}}.q2{{color:light-dark(#35803a,#86c98a)}}\
+.q3{{color:light-dark(#8f6218,#d9b06a)}}</style>\
 </head><body><pre>{body}</pre></body></html>"
     )
 }

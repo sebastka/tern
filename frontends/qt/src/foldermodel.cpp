@@ -152,7 +152,8 @@ QVariant FolderModel::data(const QModelIndex &index, int role) const
     switch (role) {
     case Qt::DisplayRole:
         // The unread count is drawn as a badge (BadgeDelegate, UnreadRole).
-        return node.name;
+        // IMAP spells this one in capitals.
+        return node.role == u"inbox" && node.name == u"INBOX" ? tr("Inbox") : node.name;
     case Qt::ToolTipRole:
         return literal(isAccount ? node.name
                                  : tr("%1\n%2 messages, %3 unread").arg(node.path).arg(node.total).arg(node.unread));
@@ -161,7 +162,7 @@ QVariant FolderModel::data(const QModelIndex &index, int role) const
     case Qt::FontRole:
         if (node.unread > 0 || isAccount) {
             QFont f;
-            f.setBold(true);
+            f.setWeight(QFont::DemiBold);
             return f;
         }
         return {};

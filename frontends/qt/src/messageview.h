@@ -99,8 +99,14 @@ Q_SIGNALS:
     /// The pointer is over this link; empty if over none.
     void linkHovered(const QString &url);
 
+protected:
+    void changeEvent(QEvent *event) override;
+
 private:
     void load();
+    // A line in the middle instead of a message.
+    void showNote(const QString &text);
+    void applyColors();
     void fitAttachmentBar();
     void updateHeaderView();
     // "to Ann, Bob, +3", or every recipient when expanded.
@@ -119,6 +125,8 @@ private:
     QWebEngineView *m_web = nullptr;
 
     QWidget *m_header = nullptr;
+    // Hairline between header and message.
+    QWidget *m_line = nullptr;
     QLabel *m_subject = nullptr;
     // Sender block: avatar, name, address, date, recipient summary.
     QWidget *m_senderBlock = nullptr;

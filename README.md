@@ -38,6 +38,8 @@ nix profile install $(curl -fsSL https://github.com/sebastka/tern/releases/downl
 
 Each release has a `SHA256SUMS` file, and the closures carry a build attestation: `gh attestation verify <file> --repo sebastka/tern`. A NixOS configuration that builds Tern itself reuses the imported paths only if it uses the same nixpkgs as the flake's `flake.lock` (no `inputs.nixpkgs.follows`); otherwise its derivation differs and it builds from source.
 
+On Plasma, following your own nixpkgs is still the better choice (`inputs.tern.inputs.nixpkgs.follows = "nixpkgs"`): the Breeze style, color scheme and icons are plugins of your system, and they only load if Tern uses exactly the same Qt version. With another version, Tern at best falls back to Qt's own Fusion style and its built-in icons; at worst a style loads halfway, which leaves black bars and missing text, or crashes.
+
 ## Building
 
 ```sh
@@ -380,7 +382,7 @@ folders = ["INBOX"]                 # folders that notify; patterns, e.g. ["INBO
 exclude_folders = []                # folders that never notify (same patterns); they win over `folders`
 ```
 
-With `style = "cards"`, the first line has the sender and the date, the second the subject and the beginning of the text. That suits the wide layout, where a table cuts subjects off. Encrypted messages show no text. The week in the date sections ("Earlier this week", "Last week") starts on the day usual in your locale (`LC_TIME`).
+With `style = "cards"`, each message has the sender's initials; the first line has the sender and the date, the second the subject and the beginning of the text. That suits the wide layout, where a table cuts subjects off. Encrypted messages show no text. The week in the date sections ("Earlier this week", "Last week") starts on the day usual in your locale (`LC_TIME`).
 
 `folders` and `exclude_folders`, here and in `[sync]`, and `idle_folders` take folder patterns. Write `/` between
 levels whatever the server uses (Tern converts it to the server's separator,

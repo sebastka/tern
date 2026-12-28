@@ -1,6 +1,7 @@
 #include "messagelistmodel.h"
 
 #include "delegates.h"
+#include "look.h"
 
 #include <QApplication>
 #include <algorithm>
@@ -185,12 +186,12 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
             return m_headerLabels.value(h);
         case Qt::FontRole: {
             QFont f;
-            f.setBold(true);
+            f.setWeight(QFont::DemiBold);
             f.setPointSizeF(f.pointSizeF() * 0.9);
             return f;
         }
         case Qt::ForegroundRole:
-            return QApplication::palette().color(QPalette::PlaceholderText);
+            return look::faint(QApplication::palette());
         default:
             return {};
         }
@@ -277,7 +278,7 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
     case Qt::FontRole:
         if (r->unread) {
             QFont f;
-            f.setBold(true);
+            f.setWeight(QFont::DemiBold);
             return f;
         }
         return {};
@@ -289,7 +290,9 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
         return {};
     case Qt::ForegroundRole:
         if (r->flagged && (col == Column::Subject || col == Column::Flag))
-            return QColor(0xc0, 0x39, 0x2b);
+            return look::flagged(QApplication::palette());
+        if (!r->unread && (col == Column::Date || col == Column::Size))
+            return look::faint(QApplication::palette());
         return {};
     case Qt::ToolTipRole:
         if (col == Column::Date)

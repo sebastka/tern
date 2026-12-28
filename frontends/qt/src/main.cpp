@@ -1,5 +1,6 @@
 #include "composewindow.h"
 #include "core.h"
+#include "look.h"
 #include "mainwindow.h"
 #include "messageview.h"
 #include "profilepicker.h"
@@ -95,6 +96,7 @@ int main(int argc, char *argv[])
     QApplication::setApplicationDisplayName(QStringLiteral("Tern"));
     QApplication::setApplicationVersion(QStringLiteral(TERN_VERSION));
     QApplication::setDesktopFileName(QStringLiteral("fr.karlsen.Tern"));
+    tern::look::installIcons();
     // Installed icon if the theme has it, else the embedded copy.
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("fr.karlsen.Tern"),
                                                  QIcon(QStringLiteral(":/icons/fr.karlsen.Tern.svg"))));
