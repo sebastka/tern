@@ -13,8 +13,7 @@ the implementation deliberately does less than the architecture describes
 - **Rust edition 2024, MSRV 1.89.** 1.89 is needed for `std::fs::File::try_lock`
   (used for the profile lock instead of the `fs4` crate) and let-chains.
 - **Workspace dependencies** are declared once in the root `Cargo.toml`.
-- **TLS crypto provider: `ring`** (for both rustls and lettre), not
-  `aws-lc-rs`: it builds without CMake/NASM on both x86_64 and aarch64.
+- **TLS crypto provider: `aws-lc-rs`**, for rustls and lettre, chosen in one place (`tern_imap::crypto_provider`). It prefers the post-quantum key exchange X25519MLKEM768, so recorded traffic stays safe from later quantum computers when the server supports it too. *Changed:* first `ring`, because it builds without CMake; rustls deprecated that provider in 0.23.48 for having no post-quantum key exchange.
 - **Development environment:** `nix develop` (the flake's dev shell) has Rust,
   CMake, Ninja, Corrosion, Qt and libcanberra; the CMake build and
   `cargo test` run in it.
@@ -65,6 +64,7 @@ the implementation deliberately does less than the architecture describes
   came first.
   - Everything but majors merges itself once the required checks pass. *Changed:* that includes 0.x minor bumps in Cargo (0.40 -> 0.41), which may be breaking and first counted as majors. Each has its own pull request, and the checks decide.
   - Fresh releases wait 3 days; security fixes come at any time.
+  - Cargo updates go to `Cargo.lock` with the exact version (`rangeStrategy: "update-lockfile"`). With `bump`, Cargo picked the newest release, which could be younger than 3 days, and Renovate then refused its own update.
   - Updates arrive at any time, grouped: Rust crates, Actions, container images, plus lock-file maintenance for `Cargo.lock` and `flake.lock`. *Changed:* first only at night, but the hosted app chooses when it runs and never did so in those hours: no update was proposed for a month.
 - **Nix only:** Tern is built and distributed as a Nix flake. *Changed:*
   RPM (Fedora 44) and .deb (Debian 13) packages, with their CI builds, came

@@ -46,9 +46,11 @@
       labels: ["major"],
     },
     {
-      description: "Raise Cargo.toml requirements, not only Cargo.lock.",
+      // "bump" would let Cargo pick the newest version, which may be younger
+      // than minimumReleaseAge: Renovate then refuses its own update.
+      description: "Update Cargo.lock to the exact version; Cargo.toml only when its requirement doesn't allow it.",
       matchManagers: ["cargo"],
-      rangeStrategy: "bump",
+      rangeStrategy: "update-lockfile",
     },
     {
       groupName: "Rust crates (non-major)",

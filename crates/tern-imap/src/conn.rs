@@ -209,6 +209,12 @@ impl AsyncWrite for Conn {
     }
 }
 
+/// The cryptography behind TLS, everywhere: AWS-LC, with post-quantum key
+/// exchange (X25519MLKEM768) preferred.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// Shared TLS client config with the platform trust store.
 pub fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -221,10 +227,9 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
             }
             let (added, ignored) = roots.add_parsable_certificates(found.certs);
             tracing::debug!(added, ignored, "system trust store loaded");
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let config = rustls::ClientConfig::builder_with_provider(provider)
+            let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
                 .with_safe_default_protocol_versions()
-                .expect("ring supports the default protocol versions")
+                .expect("AWS-LC supports the default protocol versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             Arc::new(config)
@@ -247,6 +252,11 @@ pub async fn tls_wrap(host: &str, tcp: TcpStream) -> io::Result<Conn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_quantum_key_exchange_comes_first() {
+        assert_eq!(tls_config().crypto_provider().kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+    }
 
     #[test]
     fn deep_nesting_is_refused() {

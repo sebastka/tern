@@ -329,7 +329,7 @@ pub fn html_to_text(html: &str) -> String {
 
 /// HTML → Markdown.
 pub fn html_to_markdown(html: &str) -> String {
-    htmd::convert(&clean_html(html)).unwrap_or_else(|_| html_to_text(html))
+    htmd::convert(clean_html(html).as_str()).unwrap_or_else(|_| html_to_text(html))
 }
 
 /// Convert a body between editor formats.

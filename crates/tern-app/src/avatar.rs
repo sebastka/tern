@@ -58,8 +58,8 @@ pub(crate) fn http_agent(https_only: bool, max_redirects: u32) -> ureq::Agent {
         .collect();
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
-        // ring, like the rest of Tern's TLS.
-        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        // The same as the rest of Tern's TLS.
+        .unversioned_rustls_crypto_provider(tern_imap::crypto_provider())
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
