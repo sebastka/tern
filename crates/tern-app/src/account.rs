@@ -68,10 +68,14 @@ pub struct AccountRt {
     index_wake: Notify,
     /// Passwords already asked for, while they work.
     passwords: tokio::sync::Mutex<Vec<(PasswordSource, String)>>,
-    stopped: AtomicBool,
+    pub(crate) stopped: AtomicBool,
     /// Configured Sent folder (`sent_folder`, `/`-separated), resolved over
     /// account, profile and tern.toml. Kept current on config reloads.
     pub sent_folder: Mutex<Option<String>>,
+    /// While `[autocrypt]` is on, as configured for the account or profile.
+    pub(crate) autocrypt: Mutex<Option<crate::autocrypt::State>>,
+    /// The account's data directory.
+    pub(crate) dir: PathBuf,
     tx: mpsc::UnboundedSender<Request>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -96,6 +100,11 @@ impl AccountRt {
     /// A login failed: ask again next time.
     pub async fn forget_passwords(&self) {
         self.passwords.lock().await.clear();
+    }
+
+    /// Run the background pass over new messages.
+    pub fn wake_index(&self) {
+        self.index_wake.notify_one();
     }
 
     /// Does the message list show snippets? Builds missing ones.
@@ -210,6 +219,8 @@ pub fn start(
         passwords: tokio::sync::Mutex::default(),
         stopped: AtomicBool::new(false),
         sent_folder: Mutex::new(None),
+        autocrypt: Mutex::new(None),
+        dir: dir.clone(),
         tx: tx.clone(),
         tasks: Mutex::new(Vec::new()),
     });
@@ -225,6 +236,7 @@ pub fn start(
         jmap: None,
         table,
         changes_again: false,
+        unreadable: 0,
     };
     let handle = rt.spawn(worker.run());
     acc.tasks.lock().expect("fresh mutex").push(handle);
@@ -274,6 +286,13 @@ async fn update_index(acc: Arc<AccountRt>, hub: Arc<Hub>) {
                 warn!(account = %acc.id, "snippets: {e}");
             }
         }
+        if let Some(state) = acc.autocrypt() {
+            let a = acc.clone();
+            let learn = move || crate::autocrypt::learn_all(&a, &state);
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(learn).await {
+                warn!(account = %acc.id, "{e}");
+            }
+        }
         let a = acc.clone();
         let r = tokio::task::spawn_blocking(move || match &a.index {
             Some(index) => index.update(&a.store, &a.blobs, &a.stopped),
@@ -313,6 +332,17 @@ struct Worker {
     table: PathBuf,
     /// The server announced changes while a sync was running.
     changes_again: bool,
+    /// Folders that couldn't be synced last time: the user knows.
+    unreadable: usize,
+}
+
+/// Problems with a single folder, as text. Others are errors.
+fn one_folder(r: tern_core::Result<()>) -> Result<Option<String>, Failure> {
+    match r {
+        Ok(()) => Ok(None),
+        Err(tern_core::Error::Backend(e)) if e.concerns_one_item() => Ok(Some(e.to_string())),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A connection that reports changes.
@@ -628,21 +658,42 @@ impl Worker {
         let ctx = SyncContext { store: &store, blobs: &blobs, events: &events, exclude: &exclude };
         let states = ctx.sync_folder_list(b).await?;
         let folders = ctx.sync_order()?;
+        // A folder that can't be read (shared without the right to) must not
+        // keep the others from being synced.
+        let mut unreadable: Vec<(&str, String)> = Vec::new();
         for f in &folders {
             if let Some(s) = states.get(&f.name)
                 && ctx.is_current(f, s)?
             {
                 continue;
             }
-            ctx.sync_folder(b, f).await?;
+            if let Some(e) = one_folder(ctx.sync_folder(b, f).await)? {
+                unreadable.push((&f.name, e));
+            }
             self.interleave(b).await?;
         }
         for f in &folders {
-            ctx.fetch_bodies(b, f).await?;
+            if unreadable.iter().any(|(name, _)| *name == f.name) {
+                continue;
+            }
+            if let Some(e) = one_folder(ctx.fetch_bodies(b, f).await)? {
+                unreadable.push((&f.name, e));
+            }
             self.acc.index_wake.notify_one();
             self.interleave(b).await?;
         }
         self.hub.progress_done(&self.acc.id);
+        for (name, e) in &unreadable {
+            warn!(account = %self.acc.id, folder = name, "not synced: {e}");
+        }
+        if let [(name, e), ..] = unreadable.as_slice()
+            && self.unreadable != unreadable.len()
+        {
+            let more =
+                if unreadable.len() > 1 { format!(" (and {} more)", unreadable.len() - 1) } else { String::new() };
+            self.hub.error(format!("{}: folder {name} was not synced{more}: {e}", self.acc.config.config.name));
+        }
+        self.unreadable = unreadable.len();
         Ok(())
     }
 
@@ -706,17 +757,29 @@ impl Worker {
                     continue;
                 }
             };
-            let mut result = self.submit(&submitter, &item.meta, &raw).await;
+            // Noted before, in case Tern is stopped in the middle.
+            let retry = item.meta.attempts > 0;
+            item.meta.attempts += 1;
+            if let Err(e) = self.acc.outbox.update(&item) {
+                self.hub.error(format!("outbox: {e}"));
+                continue;
+            }
+            let mut result = self.submit(&submitter, &item.meta, retry, &raw).await;
             // Tokens can be revoked before they expire: once more with a new one.
+            if matches!(result, Err(SendError::TokenRefused(_))) {
+                // A password: ask again next time.
+                self.acc.forget_passwords().await;
+            }
             if matches!(result, Err(SendError::TokenRefused(_)))
                 && !renewed
+                && self.acc.oauth.is_some()
                 && let Submitter::Smtp(_, refused) = &submitter
             {
                 renewed = true;
                 match self.submitter(Some(refused)).await {
                     Ok(s) => {
                         submitter = s;
-                        result = self.submit(&submitter, &item.meta, &raw).await;
+                        result = self.submit(&submitter, &item.meta, retry, &raw).await;
                     }
                     Err(m) => result = Err(SendError::Transient(m)),
                 }
@@ -739,14 +802,12 @@ impl Worker {
                     let _ = self.acc.tx.send(Request::Replay);
                 }
                 Err(SendError::Transient(e) | SendError::TokenRefused(e)) => {
-                    item.meta.attempts += 1;
                     item.meta.last_error = Some(e.clone());
                     let _ = self.acc.outbox.update(&item);
                     self.hub.sent(false, format!("Not sent yet, will retry: {e}"));
                     return;
                 }
                 Err(SendError::Permanent(e)) => {
-                    item.meta.attempts += 1;
                     item.meta.failed = true;
                     item.meta.last_error = Some(e.clone());
                     let _ = self.acc.outbox.update(&item);
@@ -774,7 +835,13 @@ impl Worker {
         Ok(Submitter::Smtp(Box::new(tern_smtp::Sender::new(&s).map_err(|e| e.to_string())?), s.password))
     }
 
-    async fn submit(&self, submitter: &Submitter, meta: &tern_smtp::OutboxMeta, raw: &[u8]) -> Result<(), SendError> {
+    async fn submit(
+        &self,
+        submitter: &Submitter,
+        meta: &tern_smtp::OutboxMeta,
+        retry: bool,
+        raw: &[u8],
+    ) -> Result<(), SendError> {
         let client = match submitter {
             Submitter::Smtp(sender, _) => return sender.send(&meta.from, &meta.recipients, raw).await,
             Submitter::Jmap(client) => client,
@@ -785,7 +852,7 @@ impl Worker {
             recipients: &meta.recipients,
             raw,
             sent_folder: sent_folder.as_deref(),
-            retry: meta.attempts > 0,
+            retry,
         };
         match client.submit(message).await {
             // Show the copy, even if the server announces nothing.
@@ -878,15 +945,26 @@ impl Worker {
         let tx = self.acc.tx.clone();
         let account = self.acc.id.clone();
         let mut sign_ins = self.acc.oauth.as_ref().map(|o| o.sign_ins());
+        let with_password = self.acc.oauth.is_none();
         let handle = self.rt.spawn(async move {
+            let mut last = None::<Instant>;
             loop {
                 match watch.wait(Duration::from_secs(25 * 60)).await {
                     Ok(WaitOutcome::Changed) => {
+                        // Some servers never stop announcing: once a second
+                        // is enough.
+                        let pause = last.map(|l| Duration::from_secs(1).saturating_sub(l.elapsed()));
+                        tokio::time::sleep(pause.unwrap_or_default()).await;
+                        last = Some(Instant::now());
                         if tx.send(request.clone()).is_err() {
                             return;
                         }
                     }
                     Ok(WaitOutcome::Timeout) => {}
+                    // The worker tells the user; it logged in with the same.
+                    Err(BackendError::Auth(_)) if with_password => {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
                     Err(BackendError::Auth(_)) => {
                         // Go on once the user has signed in again.
                         let Some(s) = &mut sign_ins else { return };

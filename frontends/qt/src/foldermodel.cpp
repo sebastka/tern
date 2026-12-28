@@ -154,8 +154,8 @@ QVariant FolderModel::data(const QModelIndex &index, int role) const
         // The unread count is drawn as a badge (BadgeDelegate, UnreadRole).
         return node.name;
     case Qt::ToolTipRole:
-        return isAccount ? node.name
-                         : tr("%1\n%2 messages, %3 unread").arg(node.path).arg(node.total).arg(node.unread);
+        return literal(isAccount ? node.name
+                                 : tr("%1\n%2 messages, %3 unread").arg(node.path).arg(node.total).arg(node.unread));
     case Qt::DecorationRole:
         return roleIcon(node.role, isAccount);
     case Qt::FontRole:

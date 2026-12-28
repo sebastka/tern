@@ -18,6 +18,8 @@ MessageBar::MessageBar(QWidget *parent) : QFrame(parent)
     m_icon = new QLabel(this);
     m_text = new QLabel(this);
     m_text->setWordWrap(true);
+    // Contains what others wrote (names in keys): never as HTML.
+    m_text->setTextFormat(Qt::PlainText);
     m_text->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_layout->addWidget(m_icon, 0, Qt::AlignTop);
     m_layout->addWidget(m_text, 1);

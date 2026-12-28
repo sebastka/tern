@@ -97,7 +97,7 @@ impl SieveClient {
         let tcp = timed(conn::tcp(&s.host, s.port)).await.map_err(failed)?;
         let io = match s.security {
             Security::Implicit => timed(conn::tls_wrap(&s.host, tcp)).await.map_err(failed)?,
-            Security::StartTls | Security::Plaintext => Conn::Plain(tcp),
+            Security::StartTls | Security::Plaintext => Conn::plain(tcp),
         };
         let mut c = Self { io: BufReader::new(io), caps: HashMap::new() };
         c.read_capabilities().await?;
@@ -107,7 +107,7 @@ impl SieveClient {
             if !c.io.buffer().is_empty() {
                 return Err(BackendError::Protocol("unexpected data before TLS".into()));
             }
-            let Conn::Plain(tcp) = c.io.into_inner() else { unreachable!("STARTTLS on a plain connection") };
+            let tcp = c.io.into_inner().into_tcp().expect("STARTTLS on a plain connection");
             let tls = timed(conn::tls_wrap(&s.host, tcp)).await.map_err(failed)?;
             c = Self { io: BufReader::new(tls), caps: HashMap::new() };
             // Sent again without being asked.

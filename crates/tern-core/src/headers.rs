@@ -1,6 +1,6 @@
 //! Extract the indexed [`Envelope`] from raw RFC 5322 header bytes.
 
-use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
+use mail_parser::{HeaderValue, Message, MessageParser, MimeHeaders, PartType};
 
 use crate::model::{Address, Envelope};
 
@@ -12,6 +12,67 @@ pub fn is_smime_encrypted(ct: &mail_parser::ContentType<'_>) -> bool {
         && !ct
             .attribute("smime-type")
             .is_some_and(|t| t.eq_ignore_ascii_case("signed-data") || t.eq_ignore_ascii_case("certs-only"))
+}
+
+/// Parse a whole message. Always use this instead of mail-parser's `parse`:
+/// messages nested in thousands of others overflow the stack when dropped,
+/// which ends the process. `None` for these, and if there is nothing to parse.
+pub fn parse_message(raw: &[u8]) -> Option<Message<'_>> {
+    (!nested_too_deep(raw)).then(|| MessageParser::default().parse(raw)).flatten()
+}
+
+/// Real mail has a few levels; 2 MiB of stack are enough for some 30,000.
+const MAX_LEVELS: usize = 200;
+
+fn nested_too_deep(raw: &[u8]) -> bool {
+    // Every level needs one of these words.
+    let words =
+        raw.windows(6).filter(|w| [&b"rfc822"[..], b"global", b"digest"].iter().any(|n| w.eq_ignore_ascii_case(n)));
+    if words.take(MAX_LEVELS + 1).count() <= MAX_LEVELS {
+        return false;
+    }
+    // Text can have them as well: have a look, with a stack for any depth.
+    // (Reserving that much address space costs nothing.)
+    let levels = || {
+        let msg = MessageParser::default().parse(raw);
+        let mut level: Vec<&Message<'_>> = msg.iter().collect();
+        let mut depth = 0;
+        while !level.is_empty() && depth <= MAX_LEVELS {
+            depth += 1;
+            level = level
+                .iter()
+                .flat_map(|m| &m.parts)
+                .filter_map(|p| match &p.body {
+                    PartType::Message(m) => Some(m),
+                    _ => None,
+                })
+                .collect();
+        }
+        depth
+    };
+    let stack = (raw.len() * 64).max(64 << 20);
+    let depth = std::thread::scope(|s| {
+        let t = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, levels).ok()?;
+        t.join().ok()
+    });
+    let deep = depth.is_none_or(|d| d > MAX_LEVELS);
+    if deep {
+        tracing::warn!("a message has too many messages inside each other");
+    }
+    deep
+}
+
+/// Text from a message, for a single line on the screen: without line breaks
+/// and other control characters, and without those that reorder text
+/// ("invoice\u{202e}fdp.exe" would look like "invoiceexe.pdf").
+pub fn visible(text: &str) -> String {
+    let reorders = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars()
+        .filter(|c| !reorders(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .into()
 }
 
 /// Parse the header block of a message (also accepts a full message).
@@ -37,7 +98,7 @@ pub fn parse_envelope(raw: &[u8], fallback_date: Option<i64>) -> Envelope {
         from: addresses_of(msg.from()),
         to: addresses_of(msg.to()),
         cc: addresses_of(msg.cc()),
-        subject: msg.subject().unwrap_or("").trim().to_owned(),
+        subject: visible(msg.subject().unwrap_or("")),
         message_id: msg.message_id().map(clean_id),
         in_reply_to: text_list(msg.in_reply_to()).into_iter().next(),
         references: text_list(msg.references()),
@@ -65,10 +126,7 @@ pub fn addresses_of(a: Option<&mail_parser::Address<'_>>) -> Vec<Address> {
     let Some(a) = a else { return Vec::new() };
     a.iter()
         .filter_map(|addr| {
-            Some(Address {
-                name: addr.name().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()),
-                email: addr.address()?.trim().to_owned(),
-            })
+            Some(Address { name: addr.name().map(visible).filter(|n| !n.is_empty()), email: visible(addr.address()?) })
         })
         .collect()
 }
@@ -101,6 +159,30 @@ Message-ID: <abc@x>\r\n\
 In-Reply-To: <parent@x>\r\n\
 References: <root@x> <parent@x>\r\n\
 Content-Type: multipart/mixed; boundary=xx\r\n\r\n";
+
+    #[test]
+    fn deeply_nested_messages() {
+        for level in ["Content-Type:message/rfc822\n\n", "Content-Type: message / Global\n\n"] {
+            assert!(parse_message(level.repeat(38_000).as_bytes()).is_none());
+            assert!(parse_message(level.repeat(20).as_bytes()).is_some());
+        }
+        let digest: String =
+            (0..30_000).map(|n| format!("Content-Type:multipart/digest;boundary={n}\n\n--{n}\n\n")).collect();
+        assert!(parse_message(digest.as_bytes()).is_none());
+        // Many side by side, and text about them, are fine.
+        let part = "--x\nContent-Type: message/rfc822\n\nSubject: a\n\nb\n";
+        let flat = format!("Content-Type: multipart/mixed; boundary=x\n\n{}--x--\n", part.repeat(1000));
+        assert_eq!(parse_message(flat.as_bytes()).unwrap().parts.len(), 1001);
+        assert!(parse_message(format!("Subject: a\n\n{}", "message/rfc822\n".repeat(5000)).as_bytes()).is_some());
+    }
+
+    #[test]
+    fn misleading_characters() {
+        assert_eq!(visible(" invoice\u{202e}fdp.exe\r\nBcc: x\u{7}"), "invoicefdp.exe  Bcc: x");
+        let e =
+            parse_envelope(b"From: =?utf-8?q?A=0D=0AB?= <a@b.org>\r\nSubject: =?utf-8?q?=E2=80=AEabc?=\r\n\r\n", None);
+        assert_eq!((e.from[0].name.as_deref(), e.subject.as_str()), (Some("A  B"), "abc"));
+    }
 
     #[test]
     fn parses_envelope() {

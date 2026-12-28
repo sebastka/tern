@@ -9,6 +9,7 @@
 //! * HTML: multipart/alternative, a text rendering and the editor's HTML,
 //!   cleaned with ammonia
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -51,13 +52,157 @@ fn linkify_escaped(line: &str) -> String {
 }
 
 /// Split a plain-text line into quote depth and content (`> > x` → 2, `x`).
+/// HTML whose elements are nested so deeply that no real mail does it, as
+/// plain text in one element: the time to parse or convert HTML grows with the
+/// square of the depth (to minutes, for a small mail).
+pub(crate) fn limit_depth(html: &str) -> Cow<'_, str> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").expect("valid regex"));
+    if !is_deep(html) {
+        return Cow::Borrowed(html);
+    }
+    let text = TAG.replace_all(html, " ").replace(['<', '>'], " ");
+    Cow::Owned(format!("<pre>{text}</pre>"))
+}
+
+/// Are there more than 500 elements inside each other? Where browsers and this
+/// may disagree about what an end tag closes, it counts as closing nothing.
+fn is_deep(html: &str) -> bool {
+    const MAX: usize = 500;
+    // Never contain themselves (the end tag may be left out), or don't slow
+    // anything down.
+    const IGNORED: &[&str] = &[
+        "a", "area", "b", "base", "big", "body", "br", "code", "col", "colgroup", "dd", "dt", "em", "embed", "font",
+        "head", "hr", "html", "i", "img", "input", "li", "link", "meta", "nobr", "option", "p", "param", "s", "small",
+        "source", "span", "strike", "strong", "sub", "sup", "tbody", "td", "tfoot", "th", "thead", "tr", "track", "tt",
+        "u", "wbr",
+    ];
+    // Their end tags also close what is open inside.
+    const BLOCKS: &[&str] = &[
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "center",
+        "details",
+        "dir",
+        "div",
+        "dl",
+        "fieldset",
+        "figure",
+        "footer",
+        "header",
+        "main",
+        "menu",
+        "nav",
+        "ol",
+        "pre",
+        "section",
+        "table",
+        "ul",
+    ];
+    // No end tag reaches out of these.
+    const WALLS: &[&str] = &["table", "object", "template", "marquee", "applet", "caption"];
+    // Contain text, up to their end tag.
+    const RAW: &[&str] = &["style", "script", "title", "textarea", "xmp", "iframe", "noembed", "noframes"];
+
+    let bytes = html.as_bytes();
+    let mut open: Vec<String> = Vec::new();
+    // Inside a tag, up to this position; end tags there don't count.
+    let mut tag_end = 0;
+    // Inside an element of `RAW`, or a CDATA section.
+    let mut raw: Option<String> = None;
+    let mut at = 0;
+    while let Some(i) = html[at..].find('<').map(|n| at + n) {
+        at = i + 1;
+        let rest = &html[at..];
+        let in_tag = i < tag_end;
+        if raw.is_none() && !in_tag {
+            if let Some(comment) = rest.strip_prefix("!--")
+                && !comment.starts_with('>')
+                && !comment.starts_with("->")
+            {
+                let end = [comment.find("-->"), comment.find("--!>")].into_iter().flatten().min();
+                let Some(end) = end else { return false };
+                at += 3 + end;
+                continue;
+            }
+            if rest.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("![CDATA[")) {
+                raw = Some("]]>".into());
+            }
+        }
+        if raw.as_deref() == Some("]]>") && html[tag_end.min(i)..i].contains("]]>") {
+            raw = None;
+        }
+        let closes = rest.starts_with('/');
+        let name: String = rest[usize::from(closes)..]
+            .bytes()
+            .take(24)
+            .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'>' | b'/' | b'<'))
+            .map(|b| char::from(b.to_ascii_lowercase()))
+            .collect();
+        if !in_tag {
+            tag_end = end_of_tag(bytes, at);
+        }
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        if closes {
+            if raw.as_ref() == Some(&name) {
+                raw = None;
+            } else if raw.is_some() || in_tag {
+                continue;
+            }
+            if open.last() == Some(&name) {
+                open.pop();
+            } else if BLOCKS.contains(&name.as_str()) {
+                let reach = open.iter().rposition(|o| *o == name || WALLS.contains(&o.as_str()));
+                if let Some(n) = reach.filter(|&n| open[n] == name) {
+                    open.truncate(n);
+                }
+            }
+            continue;
+        }
+        if IGNORED.contains(&name.as_str()) {
+            continue;
+        }
+        if RAW.contains(&name.as_str()) && raw.is_none() && !in_tag {
+            raw = Some(name.clone());
+        }
+        open.push(name);
+        if open.len() > MAX {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where the tag beginning before `at` ends.
+fn end_of_tag(html: &[u8], at: usize) -> usize {
+    let mut quote = None;
+    let mut before = b' ';
+    for (i, &b) in html.iter().enumerate().skip(at) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'>' => return i + 1,
+            None if matches!(b, b'"' | b'\'') && before == b'=' => quote = Some(b),
+            None => {}
+        }
+        if !b.is_ascii_whitespace() {
+            before = b;
+        }
+    }
+    html.len()
+}
+
 fn quote_depth(line: &str) -> (usize, &str) {
     let mut depth = 0;
     let mut rest = line;
     loop {
         let trimmed = rest.trim_start_matches(' ');
         match trimmed.strip_prefix('>') {
-            Some(r) if trimmed.len() < rest.len() + 1 => {
+            // Not deeper: converting the result takes time and stack.
+            Some(r) if depth < 50 => {
                 depth += 1;
                 rest = r;
             }
@@ -179,7 +324,7 @@ pub fn markdown_to_html(md: &str) -> String {
 
 /// HTML → plain text.
 pub fn html_to_text(html: &str) -> String {
-    html2text::from_read(html.as_bytes(), 78).unwrap_or_default().trim_end().to_owned()
+    html2text::from_read(limit_depth(html).as_bytes(), 78).unwrap_or_default().trim_end().to_owned()
 }
 
 /// HTML → Markdown.
@@ -216,7 +361,7 @@ pub fn clean_html(html: &str) -> String {
         .url_schemes(["http", "https", "mailto", "data"].into_iter().collect())
         .link_rel(None)
         .strip_comments(true);
-    b.clean(html).to_string()
+    b.clean(&limit_depth(html)).to_string()
 }
 
 /// The text/html part: a complete document around a cleaned fragment.
@@ -270,6 +415,40 @@ pub fn signature_block(sig: &Signature, target: BodyFormat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_html_becomes_text() {
+        let many = |s: &str| s.repeat(2000);
+        for deep in [
+            many("<ul><li>"),
+            many("<div>"),
+            many("<DIV a='>'>x</b>"),
+            many("<blockquote></p>"),
+            many("<div><!-- </div> -->"),
+            many("<div><img alt=\"</div>\">"),
+            many("<div><style></div></style>"),
+            many("<div><table><tr><td></div></table>"),
+            many("<div><? </div>"),
+            many("<div><svg><![CDATA[ > </div>]]></svg>"),
+            many("<x-y>"),
+        ] {
+            assert!(limit_depth(&deep).starts_with("<pre>"), "{}", &deep[..40]);
+        }
+        for fine in [
+            many("<div><p>a<p>b</div>"),
+            many("<div><b>a</div>"),
+            many("<div><!--></div>"),
+            many("<p>a<br><img src=x>"),
+            many("<!--[if mso]><table><tr><td><![endif]--><div>x</div>"),
+            format!("<table>{}</table>", many("<tr><td>a<td><table><tr><td>b</table>")),
+            "<div>".repeat(300),
+            "<!-- never closed".into(),
+        ] {
+            assert!(!is_deep(&fine), "{}", &fine[..16]);
+        }
+        let text = limit_depth(&format!("{}<b>Hello</b> &lt;you&gt;", many("<div>"))).into_owned();
+        assert!(text.contains("Hello") && text.contains("&lt;you&gt;"));
+    }
 
     #[test]
     fn plain_to_html_quotes_and_links() {

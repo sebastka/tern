@@ -245,6 +245,8 @@ pub struct MessageView {
     pub avatar: Vec<u8>,
     /// Body not downloaded yet (header-only sync so far).
     pub body_missing: bool,
+    /// The key of this account from another mail program (Autocrypt).
+    pub setup: Option<SetupInfo>,
 }
 
 /// Editor mode / body format of an outgoing message.
@@ -309,7 +311,8 @@ pub struct Draft {
     pub recovered: bool,
 }
 
-/// Which recipients of a draft have an encryption key in the local keyring.
+/// Which recipients of a draft can be encrypted to, without looking for keys
+/// on the network.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecipientKeys {
     /// The address fields could be parsed (not while half-typed).
@@ -318,6 +321,12 @@ pub struct RecipientKeys {
     pub recipients: u32,
     /// Recipients without a usable key.
     pub missing: Vec<String>,
+    /// Recipients whose key may be outdated or came from somebody else
+    /// (Autocrypt): ask before encrypting, unless replying to encrypted mail.
+    pub unsure: Vec<String>,
+    /// Encrypt by default: everybody has a key, and it is wanted
+    /// (`encrypt_when_possible`, or both sides prefer it with Autocrypt).
+    pub encrypt: bool,
 }
 
 impl RecipientKeys {
@@ -325,6 +334,46 @@ impl RecipientKeys {
     pub fn all_have_keys(&self) -> bool {
         self.valid && self.recipients > 0 && self.missing.is_empty()
     }
+}
+
+/// A message that carries the user's own key to another mail program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupInfo {
+    /// It can't be used.
+    pub damaged: bool,
+    /// The first digits of its code, to tell several apart. May be empty.
+    pub code_begins: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutocryptAction {
+    /// Only look.
+    Status,
+    /// Create a key for the account, which must have none.
+    CreateKey,
+    /// Send the account's secret key to itself, locked with a code.
+    SendSetup,
+    /// Use the key in a setup message (see `MessageView::setup`).
+    Import { message: i64, code: String },
+}
+
+/// Result of `App::autocrypt`: what it did, and the state afterwards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutocryptReply {
+    pub request: u64,
+    /// Empty if all went well.
+    pub error: String,
+    /// `[autocrypt]` is on for the account.
+    pub enabled: bool,
+    /// The account's key; empty if it has none.
+    pub key: String,
+    /// It is the one in `[pgp]`.
+    pub key_from_config: bool,
+    pub prefer_encrypt: bool,
+    /// Correspondents with a known key.
+    pub peers: u32,
+    /// After `SendSetup`: the code. It isn't stored anywhere.
+    pub code: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +392,8 @@ pub struct AccountInfo {
     /// `[pgp] encrypt_when_possible`
     pub encrypt_when_possible: bool,
     pub has_pgp_key: bool,
+    /// `[autocrypt]` is on: OpenPGP-encrypted mail should be signed, too.
+    pub autocrypt: bool,
     /// `[smime] encrypt_when_possible`
     pub smime_encrypt_when_possible: bool,
     /// Has `[smime]`.
@@ -477,6 +528,8 @@ pub enum Event {
     },
     /// Result of `sieve`.
     SieveReply(SieveReply),
+    /// Result of `autocrypt`.
+    AutocryptReply(AutocryptReply),
     /// An outgoing message was sent (`ok`) or failed.
     SendResult {
         ok: bool,

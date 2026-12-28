@@ -66,8 +66,13 @@ struct Grant {
 
 fn random() -> String {
     let mut bytes = [0u8; 32];
-    rustls::crypto::ring::default_provider().secure_random.fill(&mut bytes).expect("system random numbers");
+    fill_random(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Unpredictable numbers, for secrets.
+pub(crate) fn fill_random(bytes: &mut [u8]) {
+    rustls::crypto::ring::default_provider().secure_random.fill(bytes).expect("system random numbers");
 }
 
 fn challenge(verifier: &str) -> String {
@@ -120,7 +125,8 @@ async fn answer(mut stream: TcpStream, state: String) -> Option<Result<String, S
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(60), read).await;
+    // Browsers ask again if a connection they opened ahead was closed.
+    let _ = tokio::time::timeout(Duration::from_secs(10), read).await;
     let mut query = redirect_query(&String::from_utf8_lossy(&request));
     let result = if query.get("state") != Some(&state) {
         None

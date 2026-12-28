@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tantivy.workspace = true
+tern-autocrypt.workspace = true
 tern-config.workspace = true
 tern-core.workspace = true
 tern-imap.workspace = true

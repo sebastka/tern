@@ -1,0 +1,16 @@
+[package]
+name = "tern-autocrypt"
+description = "Autocrypt Level 1 for Tern: headers, peer state, recommendations, setup messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+idna.workspace = true
+mail-parser.workspace = true
+rusqlite.workspace = true
+tern-pgp.workspace = true
+thiserror.workspace = true

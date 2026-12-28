@@ -280,7 +280,13 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
         checkRecipientKeys();
         touched();
     });
-    connect(m_sign, &QCheckBox::clicked, this, &ComposeWindow::touched);
+    connect(m_encrypt, &QCheckBox::toggled, this, &ComposeWindow::followEncrypt);
+    connect(m_sign, &QCheckBox::clicked, this, [this] {
+        m_signTouched = true;
+        touched();
+    });
+    if (draftMessage().valid() || draft.recovered)
+        m_signTouched = true;
     // A draft saved with Encrypt on: never turned off without the user, not
     // even when a key is missing now.
     if (draft.encrypt && (draftMessage().valid() || draft.recovered))
@@ -339,7 +345,7 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
         raise();
         activateWindow();
         touched();
-        QMessageBox::warning(this, tr("Message Not Sent"), error);
+        QMessageBox::warning(this, tr("Message Not Sent"), literal(error));
     });
 
     if (m_to->text().isEmpty()) {
@@ -548,25 +554,43 @@ void ComposeWindow::updateKeySettings()
         m_sign->setToolTip(hasKey    ? QString()
                            : smime() ? tr("No S/MIME certificate configured for this account")
                                      : tr("No PGP key configured for this account"));
-        m_encryptWhenPossible = smime() ? a.smime_encrypt_when_possible : a.encrypt_when_possible;
+        m_autocrypt = a.autocrypt && !smime();
+    }
+}
+
+void ComposeWindow::followEncrypt()
+{
+    // Autocrypt wants encrypted mail to be signed. The user can still turn
+    // it off.
+    if (m_signTouched)
+        return;
+    if (m_encrypt->isChecked() && m_autocrypt && m_sign->isEnabled() && !m_sign->isChecked()) {
+        m_sign->setChecked(true);
+        m_signByAutocrypt = true;
+    } else if (!m_encrypt->isChecked() && m_signByAutocrypt) {
+        m_sign->setChecked(false);
+        m_signByAutocrypt = false;
     }
 }
 
 void ComposeWindow::checkRecipientKeys()
 {
     const ffi::RecipientKeys keys =
-        core().recipient_keys(smime(), rs(m_to->text()), rs(m_cc->text()), rs(m_bcc->text()));
+        core().recipient_keys(rs(m_from->currentData().toString()), smime(), rs(m_to->text()), rs(m_cc->text()),
+                              rs(m_bcc->text()));
     // Half-typed addresses: decide once they parse.
     if (!keys.valid)
         return;
     const QStringList missing = qsl(keys.missing);
+    // Their answer to encrypted mail is worth the risk.
+    m_unsure = m_draft.encryption_required ? QStringList() : qsl(keys.unsure);
     const bool allHaveKeys = keys.recipients > 0 && missing.isEmpty();
     // Until the user decides: replies to encrypted mail stay encrypted, and
-    // `encrypt_when_possible` follows the keys.
+    // for others the configuration and the recipients' wishes count.
     if (!m_encryptTouched && m_draft.encryption_required)
         m_encrypt->setChecked(true);
-    else if (!m_encryptTouched && m_encryptWhenPossible)
-        m_encrypt->setChecked(allHaveKeys);
+    else if (!m_encryptTouched)
+        m_encrypt->setChecked(keys.encrypt);
 
     QString tip;
     if (keys.recipients == 0)
@@ -574,18 +598,22 @@ void ComposeWindow::checkRecipientKeys()
                       : tr("Encrypt with the recipients' OpenPGP keys");
     else if (allHaveKeys)
         tip = smime() ? tr("Every recipient has a valid certificate in your keyring")
+        : m_autocrypt ? tr("There is a key for every recipient")
                       : tr("Every recipient has a key in your keyring");
     else if (smime())
         tip = tr("No valid certificate in your keyring for:\n%1").arg(missing.join(u'\n'));
     else
-        tip = tr("No key in your keyring for:\n%1").arg(missing.join(u'\n'));
+        tip = (m_autocrypt ? tr("No key known for:\n%1") : tr("No key in your keyring for:\n%1"))
+                  .arg(missing.join(u'\n'));
+    if (!m_unsure.isEmpty())
+        tip += QStringLiteral("\n\n") + tr("May be unable to read it (old or second-hand key):\n%1").arg(m_unsure.join(u'\n'));
     if (m_draft.encryption_required)
         tip += QStringLiteral("\n\n") + tr("This replies to or forwards encrypted mail: sending it unencrypted exposes the quoted text.");
     else if (m_encrypt->isChecked() && !missing.isEmpty())
         tip += QStringLiteral("\n\n") + (smime() ? tr("Sending will fail. A signed message from them brings their certificate.") : tr("Sending will look for these keys (WKD, if enabled) and fail if one is missing."));
-    m_encrypt->setToolTip(tip);
+    m_encrypt->setToolTip(literal(tip));
     // Make a missing key visible without hovering.
-    m_encrypt->setIcon(m_encrypt->isChecked() && !missing.isEmpty()
+    m_encrypt->setIcon(m_encrypt->isChecked() && (!missing.isEmpty() || !m_unsure.isEmpty())
                            ? QIcon::fromTheme(QStringLiteral("dialog-warning"))
                            : QIcon());
 }
@@ -697,7 +725,7 @@ void ComposeWindow::draftSaved(const QString &error, const Key &message)
         raise();
         activateWindow();
         touched();
-        QMessageBox::warning(this, tr("Draft Not Saved"), error);
+        QMessageBox::warning(this, tr("Draft Not Saved"), literal(error));
         return;
     }
     // The next save replaces this version.
@@ -730,6 +758,19 @@ void ComposeWindow::send()
     }
     if (m_subject->text().trimmed().isEmpty()
         && QMessageBox::question(this, tr("Send"), tr("Send this message without a subject?")) != QMessageBox::Yes)
+        return;
+
+    // Addresses typed just now.
+    if (m_keyCheck->isActive()) {
+        m_keyCheck->stop();
+        checkRecipientKeys();
+    }
+    if (m_encrypt->isChecked() && !m_unsure.isEmpty()
+        && QMessageBox::question(this, tr("Send"),
+                                 literal(tr("Send this message encrypted? These recipients may be unable to read it, because "
+                                    "the key Tern knows is old or came from somebody else:\n\n%1")
+                                     .arg(m_unsure.join(u'\n'))))
+               != QMessageBox::Yes)
         return;
 
     // Building (and gpg, which may ask for a passphrase) runs in the core.

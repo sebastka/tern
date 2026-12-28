@@ -13,6 +13,7 @@ repository = "https://github.com/sebastka/tern"
 homepage = "https://github.com/sebastka/tern"
 
 [workspace.dependencies]
+tern-autocrypt = { path = "crates/tern-autocrypt" }
 tern-config = { path = "crates/tern-config" }
 tern-core = { path = "crates/tern-core" }
 tern-imap = { path = "crates/tern-imap" }
@@ -33,6 +34,7 @@ futures = "0.3"
 hickory-resolver = "0.26"
 html2text = "0.17"
 htmd = "0.5"
+idna = "1"
 jiff = "1"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "rustls-native-certs", "ring", "pool"] }
 mail-parser = { version = "0.11", features = ["full_encoding"] }
@@ -41,7 +43,7 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 regex = "1"
 # Like ureq, it gets its TLS settings (ring, system certificates) from Tern.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "gzip"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"

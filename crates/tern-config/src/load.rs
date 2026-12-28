@@ -44,6 +44,11 @@ impl Account {
         self.config.pgp.as_ref().or(profile.pgp.as_ref())
     }
 
+    /// Autocrypt settings, if it is on: account, then profile default.
+    pub fn autocrypt<'a>(&'a self, profile: &'a ProfileConfig) -> Option<&'a AutocryptConfig> {
+        self.config.autocrypt.as_ref().or(profile.autocrypt.as_ref()).filter(|a| a.enabled)
+    }
+
     /// Archive folder pattern: account, then profile default.
     pub fn archive<'a>(&'a self, profile: &'a ProfileConfig) -> Option<&'a str> {
         self.config.archive.as_deref().or(profile.archive.as_deref())
@@ -637,6 +642,18 @@ encrypt_when_possible = true
         assert_eq!(p.accounts[0].id, "posteo");
         assert_eq!(p.accounts[0].config.imap.as_ref().unwrap().effective_port(), 993);
         assert!(p.config.store.compress);
+    }
+
+    #[test]
+    fn autocrypt_settings() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "profiles/p/profile.toml", "[autocrypt]\nprefer_encrypt = true\n");
+        write(t.path(), "profiles/p/accounts/a.toml", ACCOUNT);
+        write(t.path(), "profiles/p/accounts/b.toml", &format!("{ACCOUNT}[autocrypt]\n"));
+        write(t.path(), "profiles/p/accounts/c.toml", &format!("{ACCOUNT}[autocrypt]\nenabled = false\n"));
+        let p = load_profile(t.path(), "p").unwrap();
+        let get = |i: usize| p.accounts[i].autocrypt(&p.config).map(|a| a.prefer_encrypt);
+        assert_eq!((get(0), get(1), get(2)), (Some(Some(true)), Some(None), None));
     }
 
     #[test]

@@ -33,6 +33,8 @@ mod ffi {
         sign_by_default: bool,
         encrypt_when_possible: bool,
         has_pgp_key: bool,
+        /// Encrypted OpenPGP mail should be signed.
+        autocrypt: bool,
         smime_encrypt_when_possible: bool,
         has_smime_key: bool,
         can_archive: bool,
@@ -199,6 +201,34 @@ mod ffi {
         extensions: Vec<String>,
     }
 
+    #[repr(u8)]
+    enum AutocryptActionKind {
+        Status,
+        CreateKey,
+        SendSetup,
+        /// Needs `message` and `code`.
+        Import,
+    }
+
+    /// See `tern_app::AutocryptAction`.
+    struct AutocryptAction {
+        kind: AutocryptActionKind,
+        message: i64,
+        code: String,
+    }
+
+    /// See `tern_app::AutocryptReply`.
+    struct AutocryptReply {
+        request: u64,
+        error: String,
+        enabled: bool,
+        key: String,
+        key_from_config: bool,
+        prefer_encrypt: bool,
+        peers: u32,
+        code: String,
+    }
+
     /// See `tern_app::ExportOptions`; empty means not given.
     struct ExportOptions {
         profile: String,
@@ -272,6 +302,12 @@ mod ffi {
         /// PNG/JPEG/GIF, empty if none.
         avatar: Vec<u8>,
         body_missing: bool,
+        /// Carries the account's key from another mail program.
+        is_setup: bool,
+        /// But it can't be used.
+        setup_damaged: bool,
+        /// First digits of its code, if known.
+        setup_code_begins: String,
     }
 
     #[derive(Clone)]
@@ -312,6 +348,8 @@ mod ffi {
         valid: bool,
         recipients: u32,
         missing: Vec<String>,
+        unsure: Vec<String>,
+        encrypt: bool,
     }
 
     /// A served resource or attachment; `found == false` if unavailable.
@@ -387,11 +425,13 @@ mod ffi {
         fn sign_in(self: &App, account: &str);
         /// The result arrives through `sieve_reply` with this request id.
         fn sieve(self: &App, account: &str, action: SieveAction) -> u64;
+        /// The result arrives through `autocrypt_reply` with this request id.
+        fn autocrypt(self: &App, account: &str, action: AutocryptAction) -> u64;
 
         fn prepare_reply(self: &App, key: &MessageKey, mode: ReplyMode);
         fn new_draft(self: &App, account: &str) -> Draft;
         fn mailto_draft(self: &App, account: &str, url: &str) -> Draft;
-        fn recipient_keys(self: &App, smime: bool, to: &str, cc: &str, bcc: &str) -> RecipientKeys;
+        fn recipient_keys(self: &App, account: &str, smime: bool, to: &str, cc: &str, bcc: &str) -> RecipientKeys;
         fn send(self: &App, draft: Draft) -> u64;
         fn autosave_draft(self: &App, draft: Draft);
         fn save_draft(self: &App, draft: Draft) -> u64;
@@ -418,6 +458,7 @@ mod ffi {
         fn draft_saved(self: &EventSink, request: u64, error: String, message: MessageKey);
         fn send_result(self: &EventSink, ok: bool, text: String);
         fn sieve_reply(self: &EventSink, reply: SieveReply);
+        fn autocrypt_reply(self: &EventSink, reply: AutocryptReply);
         fn error(self: &EventSink, text: String);
         /// Open this address in the user's browser.
         fn open_url(self: &EventSink, url: String);
@@ -585,6 +626,9 @@ fn view_out(v: app::MessageView) -> MessageView {
         cc_people: v.cc_people.into_iter().map(person_out).collect(),
         avatar: v.avatar,
         body_missing: v.body_missing,
+        is_setup: v.setup.is_some(),
+        setup_damaged: v.setup.as_ref().is_some_and(|s| s.damaged),
+        setup_code_begins: v.setup.map(|s| s.code_begins).unwrap_or_default(),
     }
 }
 
@@ -605,12 +649,26 @@ fn sieve_reply_out(r: app::SieveReply) -> SieveReply {
     }
 }
 
+fn autocrypt_reply_out(r: app::AutocryptReply) -> AutocryptReply {
+    AutocryptReply {
+        request: r.request,
+        error: r.error,
+        enabled: r.enabled,
+        key: r.key,
+        key_from_config: r.key_from_config,
+        prefer_encrypt: r.prefer_encrypt,
+        peers: r.peers,
+        code: r.code,
+    }
+}
+
 fn deliver(sink: &EventSink, e: app::Event) {
     match e {
         app::Event::FolderTreeChanged => sink.folder_tree_changed(),
         app::Event::ListChanged { count } => sink.list_changed(count),
         app::Event::RowsChanged => sink.rows_changed(),
         app::Event::SieveReply(r) => sink.sieve_reply(sieve_reply_out(r)),
+        app::Event::AutocryptReply(r) => sink.autocrypt_reply(autocrypt_reply_out(r)),
         app::Event::MessageLoaded(v) => sink.message_loaded(view_out(v)),
         app::Event::ComposeReady(d) => sink.compose_ready(draft_out(d)),
         app::Event::AccountStatus { account, state, text } => {
@@ -728,6 +786,7 @@ impl App {
                 sign_by_default: a.sign_by_default,
                 encrypt_when_possible: a.encrypt_when_possible,
                 has_pgp_key: a.has_pgp_key,
+                autocrypt: a.autocrypt,
                 smime_encrypt_when_possible: a.smime_encrypt_when_possible,
                 has_smime_key: a.has_smime_key,
                 can_archive: a.can_archive,
@@ -966,6 +1025,16 @@ impl App {
         self.0.sieve(account, action)
     }
 
+    fn autocrypt(&self, account: &str, a: AutocryptAction) -> u64 {
+        let action = match a.kind {
+            AutocryptActionKind::CreateKey => app::AutocryptAction::CreateKey,
+            AutocryptActionKind::SendSetup => app::AutocryptAction::SendSetup,
+            AutocryptActionKind::Import => app::AutocryptAction::Import { message: a.message, code: a.code },
+            _ => app::AutocryptAction::Status,
+        };
+        self.0.autocrypt(account, action)
+    }
+
     fn prepare_reply(&self, key: &MessageKey, mode: ReplyMode) {
         let mode = match mode {
             ReplyMode::ReplyAll => app::ReplyMode::ReplyAll,
@@ -983,9 +1052,15 @@ impl App {
         draft_out(self.0.mailto_draft(account, url))
     }
 
-    fn recipient_keys(&self, smime: bool, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
-        let k = self.0.recipient_keys(method_in(smime), to, cc, bcc);
-        RecipientKeys { valid: k.valid, recipients: k.recipients, missing: k.missing }
+    fn recipient_keys(&self, account: &str, smime: bool, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
+        let k = self.0.recipient_keys(account, method_in(smime), to, cc, bcc);
+        RecipientKeys {
+            valid: k.valid,
+            recipients: k.recipients,
+            missing: k.missing,
+            unsure: k.unsure,
+            encrypt: k.encrypt,
+        }
     }
 
     fn send(&self, draft: Draft) -> u64 {

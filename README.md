@@ -3,7 +3,7 @@
 [![CI](https://github.com/sebastka/tern/actions/workflows/ci.yaml/badge.svg)](https://github.com/sebastka/tern/actions/workflows/ci.yaml)
 
 > [!NOTE]
-> This project was created with [Anthropic Claude Opus 5.5](https://www.anthropic.com/claude).
+> This project was created with [Anthropic Claude Opus](https://www.anthropic.com/claude).
 
 A desktop mail client that only speaks standard protocols (IMAP, SMTP, JMAP, ManageSieve), keeps
 a full offline copy of your mail, is configured through TOML files only, and
@@ -110,6 +110,10 @@ sign_by_default = false
 encrypt_when_possible = false
 encrypt_subject = false             # default; Outlook and others would only show "[...]"
 
+[autocrypt]                         # optional: exchange OpenPGP keys through mail (see below)
+enabled = true                      # default if the section is there
+prefer_encrypt = true               # encrypt by default with everybody who prefers that, too
+
 [sync]                              # optional
 poll_interval_secs = 300            # folders without IDLE; at least 30
 idle_folders = ["Lists/work"]       # IDLE on these as well as INBOX; folder patterns (see below)
@@ -164,6 +168,19 @@ and no secret signing key when `sign_by_default = true`. Encrypted mail also
 goes to your own key, so you can read your sent copies.
 
 With `encrypt_subject`, the real subject of an encrypted message is inside the encrypted part (RFC 9788), and servers only see `[...]`. So does a recipient whose mail program doesn't know this; Thunderbird does. Sender, recipients and date stay readable: they are needed for delivery. Replies to encrypted mail always protect the subject, whatever the setting. When reading, the message list shows `[...]` until you open the message; the real subject is kept in memory only, so the search doesn't find it.
+
+### Autocrypt
+
+[Autocrypt](https://autocrypt.org/) makes OpenPGP work without looking for keys: every message you send carries your public key in a header, and Tern remembers the keys in the messages you receive. After one message from somebody, you can encrypt to them. K-9 Mail, Delta Chat and others do the same.
+
+It is off unless `[autocrypt]` is in the account's file or in `profile.toml`. An empty section is enough. An account that has a `[pgp] key` uses that one. For others, *Tools → Autocrypt* creates a key in your GnuPG keyring, or takes one from another program.
+
+- **Encrypting:** Tern looks for a recipient's key in your keyring first, then through WKD (if `wkd_lookup` is on), then among the Autocrypt keys. Encrypt is ticked by itself if `encrypt_when_possible` is on, or if you (`prefer_encrypt`) and all recipients prefer encryption, or if you reply to an encrypted message. If a key may no longer be in use, or came from another recipient instead of its owner, Tern says so and asks before sending.
+- **Signing:** with Autocrypt, encrypted messages are also signed, as its specification asks. A smartcard may want to be touched twice, for the signature and for your own copy of a draft.
+- **Trust:** nobody checks that an Autocrypt key belongs to the person. It protects against others reading along, not against somebody who can change your mail on the way. A signature made with such a key is shown as a warning, never as good. For that, import the key into your keyring, compare its fingerprint with the owner and certify it with `gpg`.
+- **Several devices:** *Tools → Autocrypt → Use Key in Another Program…* sends your secret key to yourself, encrypted with a code that Tern shows once. Open that message in the other program and type in the code. Tern imports such messages from other programs the same way: open the message and choose *Import Key…*. Delete the message afterwards, or keep it as a backup, but then keep the code somewhere else than in your mail.
+
+The keys of others stay out of your GnuPG keyring: they are in `~/.local/share/tern/profiles/<profile>/<account>/autocrypt.sqlite`. Your own key is only in GnuPG, and has no passphrase if Tern created it. Include `~/.gnupg` in your backups: without the key, your encrypted mail can't be read.
 
 ### JMAP
 
@@ -292,6 +309,8 @@ account_order = ["work", "posteo"]  # account file names; unlisted accounts foll
 [pgp]                               # default for all accounts of the profile
 key = "0xDEADBEEFCAFEBABE"
 sign_by_default = true
+
+[autocrypt]                         # turn on Autocrypt for all accounts of the profile
 
 [store]
 compress = true                     # zstd-compress stored messages

@@ -268,6 +268,7 @@ pub struct ProfileConfig {
     /// Identity defaults, used by accounts that don't set their own.
     pub display_name: Option<String>,
     pub pgp: Option<PgpConfig>,
+    pub autocrypt: Option<AutocryptConfig>,
     pub store: StoreConfig,
     pub remote_content: RemoteContentConfig,
     /// Default archive folder pattern for all accounts (see `AccountConfig`).
@@ -331,6 +332,7 @@ pub struct AccountConfig {
     /// Sign in through the browser instead of with a password.
     pub oauth2: Option<OAuth2Config>,
     pub pgp: Option<PgpConfig>,
+    pub autocrypt: Option<AutocryptConfig>,
     /// S/MIME. Only per account: a certificate is issued for an address.
     pub smime: Option<SmimeConfig>,
     #[serde(default)]
@@ -576,6 +578,25 @@ pub struct PgpConfig {
     /// Encrypt the subject too (RFC 9788); servers see "[...]".
     #[serde(default = "yes")]
     pub encrypt_subject: bool,
+}
+
+/// `[autocrypt]`: exchange OpenPGP keys through mail headers. On if the table
+/// is there.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct AutocryptConfig {
+    /// `false` in an account file turns off what profile.toml turned on.
+    pub enabled: bool,
+    /// Ask others to encrypt to this account by default, and do so with those
+    /// who ask for the same. Default: no, or what the program preferred that
+    /// the key was imported from.
+    pub prefer_encrypt: Option<bool>,
+}
+
+impl Default for AutocryptConfig {
+    fn default() -> Self {
+        Self { enabled: true, prefer_encrypt: None }
+    }
 }
 
 /// `[smime]` in an account file.

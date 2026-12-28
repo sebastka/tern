@@ -15,6 +15,7 @@ struct MessageView;
 struct MessageKey;
 struct Draft;
 struct SieveReply;
+struct AutocryptReply;
 
 class EventSink {
 public:
@@ -36,6 +37,8 @@ public:
     virtual void send_result(bool ok, rust::String text) const = 0;
     // Result of sieve.
     virtual void sieve_reply(SieveReply reply) const = 0;
+    // Result of autocrypt.
+    virtual void autocrypt_reply(AutocryptReply reply) const = 0;
     virtual void error(rust::String text) const = 0;
     // Open this address in the user's browser (result of sign_in).
     virtual void open_url(rust::String url) const = 0;

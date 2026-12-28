@@ -15,6 +15,7 @@
 
 class QLabel;
 class QHBoxLayout;
+class QScrollArea;
 class QPushButton;
 class QCheckBox;
 class QTextBrowser;
@@ -95,14 +96,18 @@ public:
 
 Q_SIGNALS:
     void mailtoClicked(const QUrl &url);
+    /// The pointer is over this link; empty if over none.
+    void linkHovered(const QString &url);
 
 private:
     void load();
+    void fitAttachmentBar();
     void updateHeaderView();
     // "to Ann, Bob, +3", or every recipient when expanded.
     void updateRecipients();
     void saveAttachment(quint32 index, const QString &filename);
     void openAttachment(quint32 index, const QString &filename);
+    void importKey();
     void showContextMenu(const QPoint &pos);
 
     Key m_key;
@@ -128,7 +133,10 @@ private:
     QToolButton *m_sourceButton = nullptr;
     MessageBar *m_securityBar = nullptr;
     MessageBar *m_remoteBar = nullptr;
-    QWidget *m_attachmentBar = nullptr;
+    // This message carries the account's key (Autocrypt).
+    MessageBar *m_setupBar = nullptr;
+    QPushButton *m_import = nullptr;
+    QScrollArea *m_attachmentBar = nullptr;
     QHBoxLayout *m_attachmentLayout = nullptr;
     QToolButton *m_plain = nullptr;
 };

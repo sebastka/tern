@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include "autocryptdialog.h"
 #include "composewindow.h"
 #include "delegates.h"
 #include "messagelistmodel.h"
@@ -92,6 +93,10 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     });
 
     m_view = new MessageView(this);
+    // Where a link really leads.
+    connect(m_view, &MessageView::linkHovered, this, [this](const QString &url) {
+        url.isEmpty() ? statusBar()->clearMessage() : statusBar()->showMessage(url);
+    });
     connect(m_view, &MessageView::mailtoClicked, this,
             [this](const QUrl &url) { openMailto(QString::fromLatin1(url.toEncoded())); });
 
@@ -151,7 +156,7 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
         if (ok)
             statusBar()->showMessage(text, 5000);
         else
-            QMessageBox::warning(this, tr("Sending Mail"), text);
+            QMessageBox::warning(this, tr("Sending Mail"), literal(text));
     });
     connect(b, &EventBridge::error, this, [this](const QString &text) { statusBar()->showMessage(text, 10000); });
     connect(b, &EventBridge::openUrl, this, [this](const QString &url) {
@@ -213,6 +218,7 @@ void MainWindow::createActions()
     if (!QIcon::hasThemeIcon(QStringLiteral("mail-mark-important")))
         m_flagAct->setIcon(QIcon::fromTheme(QStringLiteral("flag")));
     m_filtersAct = action(QStringLiteral("view-filter"), tr("Server Filters…"), {}, &MainWindow::editFilters);
+    m_autocryptAct = action(QStringLiteral("password-copy"), tr("Autocrypt…"), {}, &MainWindow::showAutocrypt);
     m_threadedAct = action(QStringLiteral("view-list-tree"), tr("Threaded View"), QKeySequence(Qt::Key_T), [this] {
         m_threaded = m_threadedAct->isChecked();
         reopenList();
@@ -334,6 +340,7 @@ void MainWindow::createActions()
     msg->addAction(m_sourceAct);
     QMenu *tools = menuBar()->addMenu(tr("&Tools"));
     tools->addAction(m_filtersAct);
+    tools->addAction(m_autocryptAct);
     QMenu *help = menuBar()->addMenu(tr("&Help"));
     help->addAction(tr("Configuration Problems…"), this, &MainWindow::showConfigIssues);
     help->addAction(tr("About Tern"), this, [this] {
@@ -946,6 +953,22 @@ void MainWindow::editFilters()
     (new SieveWindow(accounts, m_folder.account))->show();
 }
 
+void MainWindow::showAutocrypt()
+{
+    QList<std::pair<QString, QString>> accounts;
+    for (const auto &a : core().accounts())
+        if (a.autocrypt)
+            accounts << std::pair{qs(a.id), qs(a.name)};
+    if (accounts.isEmpty()) {
+        QMessageBox::information(this, tr("Autocrypt"),
+                                 tr("With Autocrypt, mail programs exchange the keys for encrypted mail by themselves.\n\n"
+                                    "To use it, add an empty [autocrypt] section to the account's file."));
+        return;
+    }
+    auto *d = new AutocryptDialog(accounts, m_folder.account, this);
+    d->open();
+}
+
 void MainWindow::deleteSelected()
 {
     const auto keys = toFfi(selectedKeys());
@@ -1009,7 +1032,7 @@ void MainWindow::accountStatus(const QString &account, AccountState state, const
     case AccountState::SignIn:
         s = tr("%1: sign-in needed").arg(name);
         // Why: not signed in yet, or what the server said.
-        m_signInButton->setToolTip(tr("Sign in with your web browser (%1)").arg(text));
+        m_signInButton->setToolTip(literal(tr("Sign in with your web browser (%1)").arg(text)));
         break;
     }
     // One at a time; the next account follows once this one is done.
@@ -1039,7 +1062,7 @@ void MainWindow::progress(const QString &account, const QString &folder, quint32
     m_progress->setRange(0, static_cast<int>(total));
     m_progress->setValue(static_cast<int>(done));
     m_progress->setFormat(QStringLiteral("%1 %p%").arg(folder));
-    m_progress->setToolTip(tr("%1: %2 of %3").arg(folder).arg(done).arg(total));
+    m_progress->setToolTip(literal(tr("%1: %2 of %3").arg(folder).arg(done).arg(total)));
     m_progress->show();
 }
 

@@ -71,6 +71,11 @@ public:
         auto r = std::make_shared<ffi::SieveReply>(std::move(reply));
         post([r](EventBridge *b) { Q_EMIT b->sieveReply(r); });
     }
+    void autocrypt_reply(ffi::AutocryptReply reply) const override
+    {
+        auto r = std::make_shared<ffi::AutocryptReply>(std::move(reply));
+        post([r](EventBridge *b) { Q_EMIT b->autocryptReply(r); });
+    }
     void error(rust::String text) const override
     {
         post([t = qs(text)](EventBridge *b) { Q_EMIT b->error(t); });

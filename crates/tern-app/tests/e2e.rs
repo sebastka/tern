@@ -334,6 +334,15 @@ fn cards_show_the_beginning_of_the_text() {
     assert_eq!(env.app.open_list(inbox, false, "", false, Default::default()), 2);
     assert!(env.app.list_rows(0, 9).iter().all(|r| r.snippet.is_empty()), "only for cards");
 
+    // These messages have no Date field: the time of arrival is shown.
+    let row = env.app.list_rows(0, 1).remove(0);
+    env.app.open_message(row.key, false);
+    let Event::MessageLoaded(view) = wait_for(&env.rx, "message", |e| matches!(e, Event::MessageLoaded(_))) else {
+        unreachable!()
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    assert!(view.date == row.date && (now - view.date).abs() < 600, "{}", view.date);
+
     // Switched on while Tern runs.
     let config = tern_config::Dirs::rooted(env._root.path()).config;
     std::fs::write(config.join("tern.toml"), "[ui.message_list]\nstyle = \"cards\"\n").unwrap();

@@ -30,6 +30,12 @@ impl BackendError {
     pub fn is_transient(&self) -> bool {
         matches!(self, Self::Connection(_))
     }
+
+    /// Whether the same connection and login may still work for something
+    /// else: another folder, or another message.
+    pub fn concerns_one_item(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Protocol(_))
+    }
 }
 
 pub type BackendResult<T> = std::result::Result<T, BackendError>;

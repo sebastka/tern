@@ -160,9 +160,10 @@ impl Address {
         }
     }
 
-    /// The name if present, otherwise the email.
+    /// The name if present, otherwise the email. Also the email if the name
+    /// looks like one: it could be somebody else's.
     pub fn short(&self) -> &str {
-        self.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.email)
+        self.name.as_deref().filter(|n| !n.is_empty() && !n.contains('@')).unwrap_or(&self.email)
     }
 }
 

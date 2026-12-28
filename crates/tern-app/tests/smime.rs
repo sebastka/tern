@@ -17,7 +17,12 @@ fn crypto(p: &Party) -> Crypto {
 }
 
 fn sender(key: &str) -> Sender<'_> {
-    Sender { from: Address { name: None, email: "me@example.org".into() }, key: Some(key), encrypt_subject: false }
+    Sender {
+        from: Address { name: None, email: "me@example.org".into() },
+        key: Some(key),
+        encrypt_subject: false,
+        autocrypt: None,
+    }
 }
 
 fn draft(sign: bool, encrypt: bool) -> Draft {

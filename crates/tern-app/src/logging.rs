@@ -24,7 +24,10 @@ pub fn init(log_dir: &Path) {
         .build(log_dir);
     let Ok(appender) = appender else { return };
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter = EnvFilter::try_from_env("TERN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_env("TERN_LOG")
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        // More would log passwords, and mail.
+        .add_directive("async_imap=info".parse().expect("valid"));
     let file_layer = tracing_subscriber::fmt::layer().with_writer(writer).with_ansi(false);
     let stderr_layer =
         std::env::var_os("TERN_LOG_STDERR").map(|_| tracing_subscriber::fmt::layer().with_writer(std::io::stderr));

@@ -239,7 +239,9 @@ pub async fn replay(
                 store.remove_op(*id)?;
                 report.done += 1;
             }
-            Err(Error::Backend(e)) if e.is_transient() => {
+            // Also with a wrong password: that isn't the op's fault, and each
+            // further one would only be another failed login.
+            Err(Error::Backend(e)) if e.is_transient() || matches!(e, BackendError::Auth(_)) => {
                 report.remaining = ops.len() - i;
                 return Err(Error::Backend(e));
             }
@@ -248,13 +250,18 @@ pub async fn replay(
                 warn!(%e, attempts, "pending op failed");
                 if attempts >= MAX_ATTEMPTS || matches!(e, Error::Backend(BackendError::Refused(_))) {
                     store.remove_op(*id)?;
-                    release(store, op)?;
-                    if let PendingOp::Append { blob, flags, .. } = op
-                        && flags.contains(Flags::DRAFT)
-                    {
-                        report.refused_drafts.push(blob.clone());
+                    let mut kept = "";
+                    match op {
+                        PendingOp::Append { blob, flags, .. } if flags.contains(Flags::DRAFT) => {
+                            release(store, op)?;
+                            report.refused_drafts.push(blob.clone());
+                        }
+                        // The only copy of a sent message, e.g. with a full
+                        // mailbox: it stays in the folder, on this computer.
+                        PendingOp::Append { .. } => kept = " (the message is only kept on this computer)",
+                        _ => release(store, op)?,
                     }
-                    report.dropped.push(format!("{}: {e}", describe(op)));
+                    report.dropped.push(format!("{}: {e}{kept}", describe(op)));
                 }
             }
         }
@@ -277,6 +284,7 @@ fn release(store: &Store, op: &PendingOp) -> Result<()> {
         // The server still has the originals in the source folder; the next
         // sync brings them back there. Drop the placeholders in the target.
         PendingOp::Move { messages, .. } => store.delete_placeholders(messages)?,
+        // Handed back to the user.
         PendingOp::Append { message: Some(m), .. } => store.delete_placeholders(std::slice::from_ref(m))?,
         _ => {}
     }
@@ -306,22 +314,23 @@ async fn select_checked(backend: &mut dyn MailBackend, folder: &str, uidvalidity
     }
 }
 
-/// Expunge a recently uploaded message, found by its Message-ID.
-async fn expunge_copy(backend: &mut dyn MailBackend, folder: &str, message_id: &str) -> Result<()> {
+/// A recently uploaded message, found by its Message-ID.
+async fn find_copy(backend: &mut dyn MailBackend, folder: &str, message_id: &str) -> Result<Vec<u32>> {
     backend.select(folder).await?;
     let mut uids = backend.uids(folder).await?;
     uids.sort_unstable();
     let recent = &uids[uids.len().saturating_sub(100)..];
     if recent.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let found: Vec<u32> = backend
-        .fetch_headers(folder, recent)
-        .await?
-        .iter()
-        .filter(|h| crate::headers::parse_envelope(&h.header, None).message_id.as_deref() == Some(message_id))
-        .map(|h| h.uid)
-        .collect();
+    let headers = backend.fetch_headers(folder, recent).await?;
+    let is_it =
+        |h: &&RemoteHeader| crate::headers::parse_envelope(&h.header, None).message_id.as_deref() == Some(message_id);
+    Ok(headers.iter().filter(is_it).map(|h| h.uid).collect())
+}
+
+async fn expunge_copy(backend: &mut dyn MailBackend, folder: &str, message_id: &str) -> Result<()> {
+    let found = find_copy(backend, folder, message_id).await?;
     if !found.is_empty() {
         backend.expunge(folder, &found).await?;
     }
@@ -366,10 +375,19 @@ async fn run_op(
         PendingOp::CreateFolder { name } => backend.create_folder(name).await?,
         PendingOp::Append { folder, blob, flags, message } => {
             let raw = blobs.get(blob)?;
-            let uid = backend.append(folder, *flags, &raw).await?;
+            let message_id = crate::headers::parse_envelope(&raw, None).message_id;
+            // An earlier attempt may have worked, without us hearing of it.
+            let earlier = match &message_id {
+                Some(id) if store.op_started(op_id)? => find_copy(backend, folder, id).await?.last().copied(),
+                _ => None,
+            };
+            let uid = match earlier {
+                Some(uid) => Some(uid),
+                None => backend.append(folder, *flags, &raw).await?,
+            };
             // Cancelled during the upload: take the server's copy back.
             if !store.has_op(op_id)? {
-                match (uid, crate::headers::parse_envelope(&raw, None).message_id) {
+                match (uid, message_id) {
                     (Some(uid), _) => backend.expunge(folder, &[uid]).await?,
                     (None, Some(id)) => expunge_copy(backend, folder, &id).await?,
                     (None, None) => {}

@@ -7,6 +7,7 @@
 //! the network.
 
 mod account;
+mod autocrypt;
 mod avatar;
 mod cache;
 pub mod compose;
@@ -35,6 +36,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
 
+use tern_autocrypt::Advice;
 use tern_config::{AvatarLookup, ConfigWatcher, Dirs, GlobalConfig, Profile};
 use tern_core::lock::{LockError, ProfileLock};
 use tern_core::thread::ThreadRow;
@@ -83,6 +85,13 @@ struct ProfileState {
 }
 
 impl ProfileState {
+    /// The account's OpenPGP settings: `[pgp]`, else the key that Tern created
+    /// or imported for Autocrypt.
+    fn pgp(&self, account: &tern_config::Account) -> Option<tern_config::PgpConfig> {
+        let configured = self.config.as_ref().and_then(|p| account.pgp(&p.config));
+        configured.cloned().or_else(|| self.accounts.iter().find(|a| a.id == account.id)?.autocrypt()?.own_key())
+    }
+
     fn all_issues(&self) -> Vec<String> {
         self.global_issues.iter().chain(&self.issues).chain(&self.pgp_issues).cloned().collect()
     }
@@ -202,6 +211,12 @@ impl App {
     }
 
     pub fn with_dirs(dirs: Dirs, sink: impl Fn(Event) + Send + Sync + 'static) -> Self {
+        // Mail, and what the log says about it, is nobody else's business.
+        for dir in [&dirs.data, &dirs.state, &dirs.cache] {
+            if let Err(e) = tern_core::lock::private_dir(dir) {
+                eprintln!("tern: {}: {e}", dir.display());
+            }
+        }
         logging::init(&dirs.logs());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -381,7 +396,8 @@ impl App {
             .accounts
             .iter()
             .map(|a| {
-                let pgp = a.pgp(&profile.config);
+                let pgp = p.pgp(a);
+                let pgp = pgp.as_ref();
                 let smime = a.config.smime.as_ref();
                 AccountInfo {
                     id: a.id.clone(),
@@ -390,6 +406,7 @@ impl App {
                     sign_by_default: pgp.is_some_and(|p| p.sign_by_default),
                     encrypt_when_possible: pgp.is_some_and(|p| p.encrypt_when_possible),
                     has_pgp_key: pgp.is_some(),
+                    autocrypt: a.autocrypt(&profile.config).is_some(),
                     smime_encrypt_when_possible: smime.is_some_and(|s| s.encrypt_when_possible),
                     has_smime_key: smime.is_some(),
                     can_archive: a.archive(&profile.config).is_some(),
@@ -718,6 +735,19 @@ impl App {
         request
     }
 
+    /// Look at or change what Autocrypt does for an account. The result
+    /// arrives as `Event::AutocryptReply` with the returned request id.
+    pub fn autocrypt(&self, account: &str, action: AutocryptAction) -> u64 {
+        let request = next_number();
+        let inner = self.inner.clone();
+        let account = account.to_owned();
+        self.inner.rt.spawn(async move {
+            let reply = inner.autocrypt(&account, action).await;
+            inner.hub.emit(Event::AutocryptReply(AutocryptReply { request, ..reply }));
+        });
+        request
+    }
+
     // -------------------------------------------------------------- compose
 
     /// Prepare a reply/forward; the draft arrives as `Event::ComposeReady`.
@@ -736,9 +766,14 @@ impl App {
             let (fmt, sig) = inner.compose_settings(&key.account);
             let mut draft = compose::reply_template(&key, &r, mode, &acc.config.config.email, fmt, sig.as_ref());
             draft.id = tern_smtp::mime::random_token();
-            if inner.apply_crypto_defaults(&mut draft, r.encrypted, r.method) && !draft.encrypt {
-                draft.encrypt =
-                    inner.recipient_keys(draft.method, &draft.to, &draft.cc, &draft.bcc).await.all_have_keys();
+            inner.apply_crypto_defaults(&mut draft, r.encrypted, r.method);
+            if !draft.encrypt {
+                let (to, cc, bcc) = (&draft.to, &draft.cc, &draft.bcc);
+                draft.encrypt = inner.recipient_keys(&draft.account, draft.method, to, cc, bcc).await.encrypt;
+            }
+            // Autocrypt wants encrypted mail to be signed.
+            if draft.encrypt && draft.method == CryptoMethod::OpenPgp && acc.autocrypt().is_some() {
+                draft.sign |= inner.identity(&draft.account).is_ok_and(|who| who.pgp.is_some());
             }
             inner.hub.emit(Event::ComposeReady(draft));
         });
@@ -769,11 +804,11 @@ impl App {
     }
 
     /// Which recipients in the address fields (free-form, as typed) have an
-    /// encryption key (or certificate) in the local keyring. Quick (one local
-    /// gpg call), for the composer to follow `encrypt_when_possible` while the
-    /// user types.
-    pub fn recipient_keys(&self, method: CryptoMethod, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
-        self.inner.rt.block_on(self.inner.recipient_keys(method, to, cc, bcc))
+    /// encryption key (or certificate) here, and whether to encrypt by default.
+    /// Quick (local gpg calls), for the composer to follow while the user
+    /// types.
+    pub fn recipient_keys(&self, account: &str, method: CryptoMethod, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
+        self.inner.rt.block_on(self.inner.recipient_keys(account, method, to, cc, bcc))
     }
 
     /// Convert a draft body when the user switches editor mode.
@@ -1021,6 +1056,7 @@ impl Inner {
         for acc in accounts {
             let sent = profile.account(&acc.id).and_then(|a| a.sent_folder(&profile.config, &global));
             *lock(&acc.sent_folder) = sent.map(str::to_owned);
+            acc.set_autocrypt(profile.account(&acc.id).and_then(|a| a.autocrypt(&profile.config)));
             acc.use_snippets(global.ui.message_list.style == tern_config::ListStyle::Cards);
         }
     }
@@ -1220,13 +1256,35 @@ impl Inner {
                 .as_ref()
                 .and_then(|p| p.config.as_ref())
                 .is_some_and(|p| p.config.remote_content.allows(&sender));
-        let crypto = self.crypto();
+        let mut crypto = self.crypto();
+        let autocrypt = acc.autocrypt();
+        // Junk teaches nothing, but what is known can still be used.
+        let counts = autocrypt::counts(&acc, m.folder_id);
+        if let Some(state) = &autocrypt {
+            if let Some(blob) = m.blob.as_deref().filter(|_| counts) {
+                autocrypt::learn_one(&acc, state, blob, &raw);
+            }
+            if let Some(key) = state.verification_key(&sender) {
+                crypto.gpg = crypto.gpg.with_peer_key(key);
+            }
+        }
         let opts = RenderOptions {
             crypto: &crypto,
             allow_remote,
             url_base: format!("{URL_SCHEME}:/{}/{}", key.account, key.id),
         };
-        let r = Arc::new(render::render(&raw, &opts).await);
+        let mut r = render::render(&raw, &opts).await;
+        if r.date <= 0 {
+            // No (readable) Date field: when it arrived.
+            r.date = m.envelope.date;
+        }
+        if let Some(state) = &autocrypt {
+            if counts {
+                autocrypt::learn_gossip(&acc, state, &r);
+            }
+            r.setup = autocrypt::setup_info(&acc, &raw, &r);
+        }
+        let r = Arc::new(r);
         if let Some(blob) = m.blob.filter(|_| r.subject_decrypted)
             && lock(&self.subjects).insert(blob, r.subject.clone()).as_ref() != Some(&r.subject)
         {
@@ -1283,6 +1341,7 @@ impl Inner {
                 // only a cached picture.
                 avatar: self.sender_avatar(e.from.first().map(|a| a.email.as_str()).unwrap_or_default(), false),
                 body_missing: true,
+                setup: None,
             }));
             return;
         }
@@ -1322,6 +1381,7 @@ impl Inner {
             cc_people: r.cc_people.clone(),
             avatar: self.sender_avatar(&r.sender.email, r.remote_allowed),
             body_missing: false,
+            setup: r.setup.clone(),
         }));
     }
 
@@ -1474,25 +1534,20 @@ impl Inner {
     }
 
     /// Sign and encrypt defaults that don't depend on the recipients.
-    /// Returns whether the account wants encryption when every recipient
-    /// has a key (`encrypt_when_possible`): the caller decides that once
-    /// the recipients are known (see [`Self::recipient_keys`]).
+    /// Whether to encrypt otherwise is known once there are recipients (see
+    /// [`Self::recipient_keys`]).
     /// `original` is what the message replied to uses, if anything.
-    fn apply_crypto_defaults(
-        &self,
-        d: &mut Draft,
-        replying_to_encrypted: bool,
-        original: Option<CryptoMethod>,
-    ) -> bool {
+    fn apply_crypto_defaults(&self, d: &mut Draft, replying_to_encrypted: bool, original: Option<CryptoMethod>) {
         // Replies to encrypted mail stay encrypted, configured or not: the
         // quoted text was decrypted with the user's keyring.
         d.encryption_required = replying_to_encrypted;
         d.encrypt = replying_to_encrypted;
         d.method = original.filter(|_| replying_to_encrypted).unwrap_or_default();
         let p = lock(&self.profile);
-        let Some(profile) = p.as_ref().and_then(|p| p.config.as_ref()) else { return false };
-        let Some(acc) = profile.account(&d.account) else { return false };
-        let (pgp, smime) = (acc.pgp(&profile.config), acc.config.smime.as_ref());
+        let Some(p) = p.as_ref() else { return };
+        let Some(acc) = p.config.as_ref().and_then(|c| c.account(&d.account)) else { return };
+        let pgp = p.pgp(acc);
+        let (pgp, smime) = (pgp.as_ref(), acc.config.smime.as_ref());
         if !replying_to_encrypted {
             d.method = match (pgp, smime, original) {
                 (None, Some(_), _) | (Some(_), Some(_), Some(CryptoMethod::Smime)) => CryptoMethod::Smime,
@@ -1501,18 +1556,22 @@ impl Inner {
                 _ => CryptoMethod::OpenPgp,
             };
         }
-        let (sign, encrypt) = match d.method {
-            CryptoMethod::OpenPgp => pgp.map(|p| (p.sign_by_default, p.encrypt_when_possible)),
-            CryptoMethod::Smime => smime.map(|s| (s.sign_by_default, s.encrypt_when_possible)),
-        }
-        .unwrap_or_default();
-        d.sign = sign;
-        encrypt
+        d.sign = match d.method {
+            CryptoMethod::OpenPgp => pgp.is_some_and(|p| p.sign_by_default),
+            CryptoMethod::Smime => smime.is_some_and(|s| s.sign_by_default),
+        };
     }
 
-    /// Which recipients of the address fields have a key in the local
-    /// keyring (no network lookup).
-    async fn recipient_keys(&self, method: CryptoMethod, to: &str, cc: &str, bcc: &str) -> RecipientKeys {
+    /// Which recipients of the address fields have a key here (no network
+    /// lookup), and whether to encrypt by default.
+    async fn recipient_keys(
+        &self,
+        account: &str,
+        method: CryptoMethod,
+        to: &str,
+        cc: &str,
+        bcc: &str,
+    ) -> RecipientKeys {
         let mut emails: Vec<String> = Vec::new();
         for field in [to, cc, bcc] {
             match compose::parse_addresses(field) {
@@ -1522,7 +1581,8 @@ impl Inner {
         }
         emails.sort();
         emails.dedup();
-        let found = self.crypto().without_key(method, &emails).await.map(|mut missing| {
+        let crypto = self.crypto();
+        let found = crypto.without_key(method, &emails).await.map(|mut missing| {
             if method == CryptoMethod::Smime {
                 // See `compose::build`: would be visible to the others.
                 let bcc = compose::parse_addresses(bcc).unwrap_or_default();
@@ -1530,30 +1590,61 @@ impl Inner {
             }
             missing
         });
-        match found {
-            Ok(missing) => RecipientKeys { valid: true, recipients: emails.len() as u32, missing },
+        let missing = match found {
+            Ok(missing) => missing,
             Err(e) => {
                 self.hub.error(format!("Cannot check recipient keys: {e}"));
-                RecipientKeys::default()
+                return RecipientKeys::default();
+            }
+        };
+        let mut keys = RecipientKeys { valid: true, recipients: emails.len() as u32, missing, ..Default::default() };
+        let who = self.identity(account).ok();
+        let state = who.as_ref().filter(|_| method == CryptoMethod::OpenPgp).and_then(|w| w.acc.autocrypt());
+        let wanted = who.as_ref().is_some_and(|w| match method {
+            CryptoMethod::OpenPgp => w.pgp.as_ref().is_some_and(|p| p.encrypt_when_possible),
+            CryptoMethod::Smime => w.smime.as_ref().is_some_and(|s| s.encrypt_when_possible),
+        });
+        let mut all_want = wanted;
+        if let (Some(state), Some(who)) = (state, &who) {
+            // Without a key of one's own, nobody could answer encrypted.
+            let mutual = who.pgp.is_some() && (wanted || state.mutual());
+            all_want = true;
+            let without = std::mem::take(&mut keys.missing);
+            for email in &emails {
+                let known = !without.contains(email);
+                if known && wanted {
+                    continue;
+                }
+                let (advice, _) = autocrypt::advice(&state, &crypto.gpg, email, mutual).await;
+                all_want &= advice == Advice::Encrypt;
+                match advice {
+                    _ if known => {}
+                    Advice::Disable => keys.missing.push(email.clone()),
+                    Advice::Discourage => keys.unsure.push(email.clone()),
+                    Advice::Available | Advice::Encrypt => {}
+                }
             }
         }
+        keys.encrypt = all_want && keys.all_have_keys();
+        keys
     }
 
     /// The account a draft is written for, and its identity.
     fn identity(&self, account: &str) -> Result<Identity, String> {
-        let (from, pgp, smime) = {
+        let (from, pgp, pgp_configured, smime) = {
             let p = lock(&self.profile);
-            let profile = p.as_ref().and_then(|p| p.config.as_ref()).ok_or("no profile open")?;
+            let p = p.as_ref().ok_or("no profile open")?;
+            let profile = p.config.as_ref().ok_or("no profile open")?;
             let a = profile.account(account).ok_or("unknown account")?;
             let from = tern_core::Address {
                 name: a.display_name(&profile.config).map(str::to_owned),
                 email: a.config.email.clone(),
             };
-            (from, a.pgp(&profile.config).cloned(), a.config.smime.clone())
+            (from, p.pgp(a), a.pgp(&profile.config).is_some(), a.config.smime.clone())
         };
         // Not inside the block above: `account()` takes the profile lock too.
         let acc = self.account(account).ok_or("account not running")?;
-        Ok(Identity { acc, from, pgp, smime })
+        Ok(Identity { acc, from, pgp, pgp_configured, smime })
     }
 
     /// The message a draft forwards, unless it is attached already.
@@ -1828,8 +1919,21 @@ impl Inner {
             CryptoMethod::Smime => who.smime.as_ref().is_some_and(|s| s.encrypt_subject),
         };
         let forwarded = self.forwarded(&draft)?.map(|f| f.raw);
-        let sender = compose::Sender { from: who.from.clone(), key, encrypt_subject };
-        let built = compose::build(&draft, &sender, &self.crypto(), &self.held(&draft.id), forwarded).await?;
+        let crypto = self.crypto();
+        let autocrypt = match acc.autocrypt() {
+            Some(state) => {
+                let mut to = Vec::new();
+                if draft.encrypt && draft.method == CryptoMethod::OpenPgp {
+                    for field in [&draft.to, &draft.cc, &draft.bcc] {
+                        to.extend(compose::parse_addresses(field)?.into_iter().map(|a| a.email));
+                    }
+                }
+                Some(autocrypt::for_sending(&who, &state, &crypto.gpg, &to).await)
+            }
+            None => None,
+        };
+        let sender = compose::Sender { from: who.from.clone(), key, encrypt_subject, autocrypt };
+        let built = compose::build(&draft, &sender, &crypto, &self.held(&draft.id), forwarded).await?;
         if built.subject_hidden {
             // The copy in Sent has the same bytes.
             lock(&self.subjects).insert(tern_core::blobs::hash(&built.raw), draft.subject.clone());
@@ -1869,6 +1973,8 @@ struct Identity {
     acc: Arc<AccountRt>,
     from: tern_core::Address,
     pgp: Option<tern_config::PgpConfig>,
+    /// `pgp` is from the configuration, not made for Autocrypt.
+    pgp_configured: bool,
     smime: Option<tern_config::SmimeConfig>,
 }
 
@@ -1881,10 +1987,13 @@ impl Identity {
         key.map(|key| OwnKey { method, key })
     }
 
-    /// `encrypt_when_possible`, of either: the method can still be changed.
+    /// May encrypt without being asked, with either method: it can still be
+    /// changed.
     fn encrypts(&self) -> bool {
+        let autocrypt = || self.pgp.is_some() && self.acc.autocrypt().is_some_and(|a| a.mutual());
         self.pgp.as_ref().is_some_and(|p| p.encrypt_when_possible)
             || self.smime.as_ref().is_some_and(|s| s.encrypt_when_possible)
+            || autocrypt()
     }
 }
 

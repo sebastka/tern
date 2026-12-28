@@ -5,7 +5,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mail_parser::{MessageParser, PartType};
+use mail_parser::PartType;
 use tern_core::blobs::BlobStore;
 use tern_core::store::Store;
 use tracing::warn;
@@ -50,7 +50,7 @@ pub fn update(store: &Store, blobs: &BlobStore, stop: &AtomicBool, on_batch: imp
 }
 
 fn snippet(raw: &[u8]) -> String {
-    let Some(msg) = MessageParser::default().parse(raw) else { return String::new() };
+    let Some(msg) = tern_core::headers::parse_message(raw) else { return String::new() };
     if crate::search::is_encrypted(&msg) {
         return String::new();
     }

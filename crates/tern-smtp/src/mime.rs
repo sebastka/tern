@@ -49,13 +49,16 @@ pub fn encode_header_text(s: &str) -> String {
 
 /// `Name <addr>` with the name quoted or encoded as needed.
 pub fn format_address(a: &Address) -> String {
-    match a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-        None => a.email.clone(),
-        Some(n) if !n.is_ascii() => format!("{} <{}>", encode_header_text(n), a.email),
+    // The last chance to keep a name from adding header fields.
+    let name = a.name.as_deref().unwrap_or_default().replace(char::is_control, " ");
+    let email = a.email.replace(char::is_control, "");
+    match Some(name.trim()).filter(|n| !n.is_empty()) {
+        None => email,
+        Some(n) if !n.is_ascii() || n.contains("=?") => format!("{} <{email}>", encode_header_text(n)),
         Some(n) if n.chars().all(|c| c.is_ascii_alphanumeric() || " !#$%&'*+-/=?^_`{|}~".contains(c)) => {
-            format!("{n} <{}>", a.email)
+            format!("{n} <{email}>")
         }
-        Some(n) => format!("\"{}\" <{}>", n.replace('\\', "\\\\").replace('"', "\\\""), a.email),
+        Some(n) => format!("\"{}\" <{email}>", n.replace('\\', "\\\\").replace('"', "\\\"")),
     }
 }
 
@@ -89,7 +92,8 @@ pub fn flow(text: &str) -> String {
         let prefix = if quote_len > 0 { format!("{quote} ") } else { String::new() };
         let mut rest = body;
         loop {
-            if rest.chars().count() + prefix.len() <= WIDTH {
+            // (Without counting all of a very long line for each piece.)
+            if rest.chars().take(WIDTH + 1).count() + prefix.len() <= WIDTH {
                 out.push(stuff(&format!("{prefix}{rest}"), quote_len));
                 break;
             }
@@ -346,8 +350,8 @@ pub struct Headers {
     pub references: Vec<String>,
     /// RFC 2822 date string.
     pub date: String,
-    /// More fields, written as given (values must be encoded already). Only
-    /// for drafts: this is where their Bcc goes.
+    /// More fields, written as given (values must be encoded already): the
+    /// `Autocrypt` field, and for drafts their Bcc.
     pub extra: Vec<(String, String)>,
 }
 

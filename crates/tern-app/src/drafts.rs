@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
 use serde::{Deserialize, Serialize};
 use tern_core::Address;
+use tern_core::headers::parse_message;
 use tern_smtp::mime::{self, Attachment};
 use tern_smtp::outbox::write_atomic;
 
@@ -320,11 +321,10 @@ fn header_text(msg: &Message<'_>, name: &str) -> Option<String> {
 /// Open a message from the Drafts folder in the composer, whichever client
 /// wrote it.
 pub async fn open(raw: &[u8], crypto: &Crypto) -> Result<Opened, String> {
-    let parser = MessageParser::default();
-    let outer = parser.parse(raw).ok_or("the message cannot be read")?;
+    let outer = parse_message(raw).ok_or("the message cannot be read")?;
     let mut r = Rendered::default();
     let Some(content) = render::unwrap_crypto(raw, crypto, &mut r).await else { return Err(r.text) };
-    let inner = parser.parse(&content).ok_or("the message cannot be read")?;
+    let inner = parse_message(&content).ok_or("the message cannot be read")?;
 
     let state = header_text(&outer, STATE_HEADER).map(|h| State::parse(&h));
     let html = inner.html_body.iter().filter_map(|&i| inner.parts.get(i as usize)).find_map(|p| match &p.body {

@@ -77,6 +77,7 @@ private:
     void toggleFlag();
     void viewSource();
     void editFilters();
+    void showAutocrypt();
     // Open the selected message of a Drafts folder in the composer.
     void editDraft();
     bool inDrafts() const;
@@ -139,6 +140,7 @@ private:
     QAction *m_threadedAct = nullptr;
     QAction *m_sourceAct = nullptr;
     QAction *m_filtersAct = nullptr;
+    QAction *m_autocryptAct = nullptr;
     QAction *m_menuButtonAct = nullptr;
     // Searches cover all folders of the account.
     QAction *m_allFoldersAct = nullptr;

@@ -184,7 +184,7 @@ impl JmapBackend {
     }
 
     fn take_mailboxes(&mut self, answer: &Value) -> BackendResult<()> {
-        self.mailboxes = mailboxes(answer);
+        self.mailboxes = mailboxes(answer)?;
         self.mirror.set_mailboxes(&self.mailboxes)
     }
 
@@ -310,13 +310,17 @@ fn emails(answer: &Value) -> BackendResult<Vec<Email>> {
 }
 
 /// The mailboxes in a `Mailbox/get` answer.
-fn mailboxes(answer: &Value) -> Vec<Mailbox> {
-    let list = answer["list"].as_array().map(Vec::as_slice).unwrap_or_default();
+fn mailboxes(answer: &Value) -> BackendResult<Vec<Mailbox>> {
+    // What isn't listed is deleted here: only believe a real list.
+    let list = answer["list"]
+        .as_array()
+        .ok_or_else(|| BackendError::Protocol("the server's answer has no list of mailboxes".into()))?;
     let string = |v: &Value| v.as_str().map(str::to_owned);
     let plain: Vec<(String, String, Option<String>)> =
         list.iter().filter_map(|m| Some((string(&m["id"])?, string(&m["name"])?, string(&m["parentId"])))).collect();
     let mut names = mirror::full_names(&plain);
-    list.iter()
+    Ok(list
+        .iter()
         .filter_map(|m| {
             let id = string(&m["id"])?;
             Some(Mailbox {
@@ -326,7 +330,7 @@ fn mailboxes(answer: &Value) -> Vec<Mailbox> {
                 readable: m["myRights"]["mayReadItems"].as_bool() != Some(false),
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Header block made of the fields in an `Email/get` answer.

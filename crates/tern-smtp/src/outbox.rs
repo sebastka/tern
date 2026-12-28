@@ -66,7 +66,27 @@ impl Outbox {
     pub fn open(dir: impl Into<PathBuf>) -> std::io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        let outbox = Self { dir };
+        outbox.clean()?;
+        Ok(outbox)
+    }
+
+    /// Delete what an interrupted [`Self::enqueue`] or [`Self::remove`] left.
+    /// Not what is new: it may be in the middle of being queued.
+    fn clean(&self) -> std::io::Result<()> {
+        for e in fs::read_dir(&self.dir)?.flatten() {
+            let path = e.path();
+            let rest = match path.extension().and_then(|x| x.to_str()) {
+                Some("eml") => !path.with_extension("json").exists(),
+                Some("tmp") => true,
+                _ => false,
+            };
+            let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if rest && age.is_some_and(|a| a.as_secs() > 24 * 3600) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(())
     }
 
     fn eml(&self, id: &str) -> PathBuf {
