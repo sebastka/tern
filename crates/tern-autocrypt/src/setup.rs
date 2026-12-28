@@ -1,7 +1,7 @@
 //! Autocrypt Setup Messages: the user's secret key, encrypted with a code only
 //! shown on screen, sent to oneself to use it in another mail program.
 
-use mail_parser::{Message, MimeHeaders, PartType};
+use mail_parser::{AddressList, Message};
 use tern_pgp::packet;
 
 use crate::canonical;
@@ -95,12 +95,12 @@ fn armor_block<'a>(text: &'a str, kind: &str) -> Option<(&'a str, Vec<(&'a str, 
 /// Is this a setup message for `account`? `None` if not, `Err` if it is one
 /// that can't be used.
 pub fn read(msg: &Message<'_>, account: &str) -> Option<Result<SetupMessage, &'static str>> {
-    let version = msg.header_raw(HEADER)?;
-    if version.trim() != VERSION {
+    let version = msg.headers().get(HEADER)?.raw_value();
+    if version.trim_ascii() != VERSION.as_bytes() {
         return None;
     }
-    let is_own = |a: Option<&mail_parser::Address<'_>>| {
-        let all: Vec<&str> = a.into_iter().flat_map(|a| a.iter()).filter_map(|a| a.address()).collect();
+    let is_own = |a: Option<AddressList<'_>>| {
+        let all: Vec<&str> = a.into_iter().flat_map(|a| a.mailboxes()).filter_map(|a| a.address()).collect();
         matches!(all.as_slice(), [one] if canonical(one) == canonical(account))
     };
     // Somebody else's doesn't concern this account.
@@ -111,15 +111,9 @@ pub fn read(msg: &Message<'_>, account: &str) -> Option<Result<SetupMessage, &'s
 }
 
 fn parse(msg: &Message<'_>) -> Option<SetupMessage> {
-    let part = msg.parts.iter().find(|p| {
-        p.content_type().is_some_and(|c| {
-            format!("{}/{}", c.ctype(), c.subtype().unwrap_or_default()).eq_ignore_ascii_case(CONTENT_TYPE)
-        })
-    })?;
-    if matches!(part.body, PartType::Multipart(_)) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(part.contents()).replace("\r\n", "\n");
+    let (main, sub) = CONTENT_TYPE.split_once('/')?;
+    let part = msg.root().parts().find(|p| p.is_content_type(main, sub))?;
+    let text = String::from_utf8_lossy(&part.decoded()).replace("\r\n", "\n");
     let (block, headers) = armor_block(&text, "PGP MESSAGE")?;
     // gpg would also "decrypt" what was encrypted to the user's key, by
     // anybody. This must be opened by the code.
@@ -150,7 +144,7 @@ mod tests {
     use super::*;
 
     fn read(raw: &[u8], account: &str) -> Option<Result<SetupMessage, &'static str>> {
-        super::read(&mail_parser::MessageParser::default().parse(raw).unwrap(), account)
+        super::read(&mail_parser::MessageParser::new().parse(raw).unwrap(), account)
     }
 
     #[test]

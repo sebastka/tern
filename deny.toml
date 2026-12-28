@@ -30,6 +30,10 @@ allow = [
     "MPL-2.0",
 ]
 confidence-threshold = 0.9
+exceptions = [
+    # Permissive, like MIT; only xxhash-rust (via notify).
+    { allow = ["BSL-1.0"], crate = "xxhash-rust" },
+]
 # The workspace crates are private (never published): not checked.
 private = { ignore = true }
 

@@ -57,7 +57,7 @@ cmake --build build
 
 The Rust crates also build and test on their own: `cargo test --workspace`.
 
-Outside Nix, the build needs Rust ≥ 1.89, CMake ≥ 3.24, Ninja, GCC ≥ 14 or Clang ≥ 18, Qt ≥ 6.8 with QtWebEngine, libcanberra, and `gpg` at runtime. [Corrosion](https://github.com/corrosion-rs/corrosion) is used if installed, otherwise it is fetched at configure time. These builds aren't tested in CI.
+Outside Nix, the build needs Rust ≥ 1.98, CMake ≥ 3.24, Ninja, GCC ≥ 14 or Clang ≥ 18, Qt ≥ 6.8 with QtWebEngine, libcanberra, and `gpg` at runtime. [Corrosion](https://github.com/corrosion-rs/corrosion) is used if installed, otherwise it is fetched at configure time. These builds aren't tested in CI.
 
 ## Configuration
 

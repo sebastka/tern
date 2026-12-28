@@ -96,15 +96,11 @@ impl Header {
     }
 }
 
-/// The values of all fields called `name` in `part` of a message.
-fn fields<'a>(msg: &'a Message<'_>, name: &str) -> impl Iterator<Item = String> + use<'a> {
-    let name = name.to_ascii_lowercase();
-    let raw = msg.raw_message.as_ref();
-    msg.headers().iter().filter(move |h| h.name.as_str().eq_ignore_ascii_case(&name)).filter_map(move |h| {
-        let value = raw.get(h.offset_start as usize..h.offset_end as usize)?;
-        // Longer ones are invalid; don't copy them around.
-        (value.len() <= MAX_HEADER_BYTES).then(|| String::from_utf8_lossy(value).into_owned())
-    })
+/// The values of all fields called `name` in a message.
+fn fields<'a>(msg: &'a Message<'_>, name: &'a str) -> impl Iterator<Item = String> + use<'a> {
+    // Longer ones are invalid; don't copy them around.
+    let values = msg.headers().all(name).map(|h| h.raw_value()).filter(|v| v.len() <= MAX_HEADER_BYTES);
+    values.map(|v| String::from_utf8_lossy(v).into_owned())
 }
 
 /// What a received message says about its sender.
@@ -121,9 +117,9 @@ impl Sighting {
     /// From a received message, or just its header. `None` if it is to be
     /// ignored: automatic reports, and mail from several people.
     pub fn read(raw: &[u8], now: i64) -> Option<Self> {
-        let msg = MessageParser::default().parse_headers(raw)?;
-        let report = msg.content_type_is("multipart", "report");
-        let senders: Vec<&str> = msg.from()?.iter().filter_map(|a| a.address()).collect();
+        let msg = MessageParser::new().parse_headers(raw)?;
+        let report = msg.is_content_type("multipart", "report");
+        let senders: Vec<&str> = msg.from()?.mailboxes().filter_map(|a| a.address()).collect();
         let [from] = senders.as_slice() else { return None };
         if report || !from.contains('@') {
             return None;
@@ -135,19 +131,6 @@ impl Sighting {
         let header = if valid.next().is_some() { None } else { header };
         let date = msg.date().map(|d| d.to_timestamp()).filter(|d| *d > 0).unwrap_or(now).min(now);
         Some(Self { from, date, header })
-    }
-}
-
-trait ContentTypeIs {
-    fn content_type_is(&self, main: &str, sub: &str) -> bool;
-}
-
-impl ContentTypeIs for Message<'_> {
-    fn content_type_is(&self, main: &str, sub: &str) -> bool {
-        use mail_parser::MimeHeaders;
-        self.content_type().is_some_and(|c| {
-            c.ctype().eq_ignore_ascii_case(main) && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case(sub))
-        })
     }
 }
 

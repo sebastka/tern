@@ -126,10 +126,9 @@ jobs:
       - name: Name the compiled crates
         id: crates
         run: |
-          {
-            echo "out=$(nix eval --raw .#tern.cargoArtifacts.outPath)"
-            echo "vendor=$(nix eval --raw .#tern.cargoDeps.outPath)"
-          } >> "$GITHUB_OUTPUT"
+          out=$(nix eval --raw .#tern.cargoArtifacts.outPath)
+          vendor=$(nix eval --raw .#tern.cargoDeps.outPath)
+          printf '%s\n' "out=$out" "vendor=$vendor" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -148,7 +147,10 @@ jobs:
           nix build -L --no-link .#tern.cargoArtifacts
           nix copy --to "file://$HOME/nix-crates?compression=zstd" .#tern.cargoArtifacts .#tern.cargoDeps
       - id: build
-        run: echo "out=$(nix build -L --no-link --print-out-paths .#tern)" >> "$GITHUB_OUTPUT"
+        # Not inside `echo`, which would hide a failed build.
+        run: |
+          out=$(nix build -L --no-link --print-out-paths .#tern)
+          echo "out=$out" >> "$GITHUB_OUTPUT"
       - run: nix flake check
       - name: Export the closure
         if: env.RELEASE == 'true'

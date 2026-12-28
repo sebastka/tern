@@ -14,10 +14,10 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
+use mail_parser::{AddressList, HeaderForm, Message, MessageParser, PartKind};
 use serde::{Deserialize, Serialize};
 use tern_core::Address;
-use tern_core::headers::parse_message;
+use tern_core::headers::{parse_message, raw_header};
 use tern_smtp::mime::{self, Attachment};
 use tern_smtp::outbox::write_atomic;
 
@@ -230,7 +230,7 @@ pub fn state_of(draft: &Draft) -> String {
 /// A message that was rejected when sending, as a draft again: with the Bcc
 /// recipients (only the envelope has them) and the composer's settings.
 pub fn from_rejected(raw: &[u8], recipients: &[String], state: &str) -> Vec<u8> {
-    let visible: Vec<String> = MessageParser::default()
+    let visible: Vec<String> = MessageParser::new()
         .parse_headers(raw)
         .map(|m| [m.to(), m.cc()].into_iter().flat_map(tern_core::headers::addresses_of).map(|a| a.email).collect())
         .unwrap_or_default();
@@ -313,9 +313,8 @@ pub struct Opened {
 
 /// A header field's text, with encoded words decoded.
 fn header_text(msg: &Message<'_>, name: &str) -> Option<String> {
-    let raw = msg.header_raw(name)?.trim();
-    let line = format!("Subject: {raw}\r\n\r\n");
-    Some(MessageParser::default().parse_headers(line.as_bytes())?.subject().unwrap_or_default().to_owned())
+    let value = msg.headers().get(name)?.parse_as(HeaderForm::Text);
+    Some(value.value().as_text().unwrap_or_default().trim().to_owned())
 }
 
 /// Open a message from the Drafts folder in the composer, whichever client
@@ -327,27 +326,24 @@ pub async fn open(raw: &[u8], crypto: &Crypto) -> Result<Opened, String> {
     let inner = parse_message(&content).ok_or("the message cannot be read")?;
 
     let state = header_text(&outer, STATE_HEADER).map(|h| State::parse(&h));
-    let html = inner.html_body.iter().filter_map(|&i| inner.parts.get(i as usize)).find_map(|p| match &p.body {
-        PartType::Html(h) => Some(h.as_ref()),
-        _ => None,
-    });
+    let html = render::html_parts(&inner).find(|p| matches!(p.kind(), PartKind::Html)).and_then(|p| p.text());
     let format = match state {
         Some(s) => s.format,
         None if html.is_some() => BodyFormat::Html,
         None => BodyFormat::Plain,
     };
-    let body = match (format, html) {
+    let body = match (format, &html) {
         (BodyFormat::Html, Some(html)) => format::clean_html(html),
         _ => render::body_text(&inner).replace("\r\n", "\n"),
     };
 
     let mut held = Held::new();
     let mut attachments = Vec::new();
-    for (n, part) in inner.attachments().enumerate() {
+    for (n, part) in render::attachments(&inner).enumerate() {
         let filename = part.attachment_name().map(str::to_owned).unwrap_or_else(|| format!("attachment-{}", n + 1));
         let content_type = part
             .content_type()
-            .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
+            .map(render::mime_type)
             .filter(|t| t.bytes().all(|b| b.is_ascii_alphanumeric() || b"/.+-_".contains(&b)))
             .unwrap_or_else(|| "application/octet-stream".into());
         let content_type = match part.content_type().and_then(|c| c.attribute("charset")) {
@@ -356,21 +352,17 @@ pub async fn open(raw: &[u8], crypto: &Crypto) -> Result<Opened, String> {
             }
             _ => content_type,
         };
-        let data = render::attachment_bytes(&inner, part);
+        let data = part.decoded().into_owned();
         let hash = tern_core::blobs::hash(&data);
         attachments.push(format!("{HELD_SCHEME}{hash}/{filename}"));
         held.insert(hash, Attachment { filename, content_type, data });
     }
 
-    let field = |name: &str, list: Option<&mail_parser::Address<'_>>| {
+    let field = |name: &str, list: Option<AddressList<'_>>| {
         header_text(&outer, &format!("X-Tern-{name}")).unwrap_or_else(|| render::addr_list(list).1.join(", "))
     };
-    let references: Vec<String> = match outer.references() {
-        mail_parser::HeaderValue::Text(t) => vec![t.to_string()],
-        mail_parser::HeaderValue::TextList(l) => l.iter().map(|s| s.to_string()).collect(),
-        _ => Vec::new(),
-    };
-    let forwarded_id = outer.header_raw(FORWARDED_HEADER).map(compose::clean_msgid).filter(|s| !s.is_empty());
+    let references: Vec<&str> = outer.references().into_iter().flat_map(|l| l.iter()).collect();
+    let forwarded_id = raw_header(&outer, FORWARDED_HEADER).map(compose::clean_msgid).filter(|s| !s.is_empty());
     let draft = Draft {
         to: field("To", outer.to()),
         cc: field("Cc", outer.cc()),
@@ -378,7 +370,7 @@ pub async fn open(raw: &[u8], crypto: &Crypto) -> Result<Opened, String> {
         subject: render::protected_subject(&inner, &r).or(outer.subject()).unwrap_or_default().to_owned(),
         body,
         format,
-        in_reply_to: outer.in_reply_to().as_text().unwrap_or_default().to_owned(),
+        in_reply_to: outer.in_reply_to().and_then(|l| l.last()).unwrap_or_default().to_owned(),
         references: references.join(" "),
         attachments,
         method: state.map_or(r.method.unwrap_or_default(), |s| s.method),

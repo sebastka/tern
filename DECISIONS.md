@@ -10,8 +10,7 @@ the implementation deliberately does less than the architecture describes
 
 ## Build and toolchain
 
-- **Rust edition 2024, MSRV 1.89.** 1.89 is needed for `std::fs::File::try_lock`
-  (used for the profile lock instead of the `fs4` crate) and let-chains.
+- **Rust edition 2024, MSRV 1.98**, which `mail-parser` 1 needs. *Changed:* first 1.89, for `std::fs::File::try_lock` (used for the profile lock instead of the `fs4` crate) and let-chains.
 - **Workspace dependencies** are declared once in the root `Cargo.toml`.
 - **TLS crypto provider: `aws-lc-rs`**, for rustls and lettre, chosen in one place (`tern_imap::crypto_provider`). It prefers the post-quantum key exchange X25519MLKEM768, so recorded traffic stays safe from later quantum computers when the server supports it too. *Changed:* first `ring`, because it builds without CMake; rustls deprecated that provider in 0.23.48 for having no post-quantum key exchange.
 - **Development environment:** `nix develop` (the flake's dev shell) has Rust,
@@ -300,7 +299,7 @@ the implementation deliberately does less than the architecture describes
 - **A login failure stops the queue** without counting as a failure of what is queued.
 - **Time limits are for silence, not for duration:** a slow line may take hours for a large message.
 - **An upload is not repeated blindly:** if the connection broke during an earlier attempt, Tern looks for the Message-ID among the newest 100 messages first.
-- **Limits on nesting:** parentheses in IMAP answers (200), messages inside messages (200), HTML elements (500) and quotes (50). The parsers are recursive, or take time that grows with the square of the depth; a stack overflow can't be caught. HTML nested deeper is shown as text. `tern_core::headers::parse_message` replaces mail-parser's `parse` everywhere.
+- **Limits on nesting:** parentheses in IMAP answers (200), parts and messages inside each other (63, by mail-parser), HTML elements (500) and quotes (50). The parsers are recursive, or take time that grows with the square of the depth; a stack overflow can't be caught. HTML nested deeper is shown as text. *Changed:* mail-parser 0.11 had no limit, and a deeply nested message ended the process; `tern_core::headers::parse_message` refused those (200). Now they open, and what is nested deeper is one attachment.
 - **Text from mail is never decoded twice,** and `mime::format_address` removes control characters as the last step: a name encoded twice could otherwise add header fields to a reply.
 - **Characters that reorder text** (U+202A–202E, U+2066–2069) and control characters are removed from subjects, names and file names, so `invoice\u202Efdp.exe` can't look like a PDF.
 - **Qt takes text for HTML if it looks like it:** labels with text from mail use `Qt::PlainText`; tooltips and message boxes go through `literal()`.
@@ -401,7 +400,8 @@ the implementation deliberately does less than the architecture describes
 - **Late autosaves are discarded:** they run in the background and carry a number, so one that finishes after the message was sent or closed can't bring it back.
 - **Mail the SMTP server rejects for good** opens in a composer again, from the outbox copy (with Bcc from the envelope and the settings kept in `draft_state`), since sending already removed the draft. Exception: a message encrypted without a key of the sender's own can't be opened and stays in the outbox, marked `failed`.
 - **The version to replace is recognized by its content,** not only by its local id: SQLite reuses ids, and another client may have replaced the draft meanwhile. Queue ids are never reused while Tern runs, because a cancelled upload may still be in progress. Without UIDPLUS the uploaded copy is found by Message-ID (`ExpungeCopy`).
-- **Attachments keep their exact bytes:** mail-parser converts text parts to UTF-8 and returns the outer message for unencoded nested ones, so `render::attachment_bytes` decodes them itself. This also applies to saving attachments of received mail.
+- **Attachments keep their exact bytes:** they are what `decoded()` gives, not `text()`, which converts to UTF-8. This also applies to saving attachments of received mail.
+- **What counts as an attachment** is mostly what RFC 8621 says (mail-parser's lists), with two exceptions. Pictures between the texts are listed unless the HTML shows them, because Tern doesn't show them in place; so is any part the rules leave out. And an HTML version with a file name is shown, not attached.
 - **Known limitation:** closing Tern right after saving a draft leaves the upload for the next start.
 - **Quitting:** composers are hidden while they send or save, but Qt's rule for quitting only looks at visible windows. Tern replaces it (`quitWithLastWindow`): it stays until hidden composers are done, and up to 30 s for a message to be sent.
 

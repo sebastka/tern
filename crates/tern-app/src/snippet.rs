@@ -5,7 +5,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mail_parser::PartType;
+use mail_parser::{PartKind, html_to_text};
 use tern_core::blobs::BlobStore;
 use tern_core::store::Store;
 use tracing::warn;
@@ -54,15 +54,13 @@ fn snippet(raw: &[u8]) -> String {
     if crate::search::is_encrypted(&msg) {
         return String::new();
     }
-    let part = msg.text_body.first().and_then(|&i| msg.parts.get(i as usize));
-    let text = match part.map(|p| &p.body) {
-        Some(PartType::Text(t)) => t.to_string(),
-        Some(PartType::Html(h)) => {
-            let end = (0..=h.len().min(MAX_HTML)).rev().find(|&i| h.is_char_boundary(i)).unwrap_or(0);
-            crate::search::html_words(&h[..end])
-        }
-        _ => return String::new(),
+    let part = msg.text_body().next();
+    let text = match part.map(|p| (p, p.kind())) {
+        Some((p, PartKind::Text)) => p.text(),
+        Some((p, PartKind::Html)) => p.text_prefix_bytes(MAX_HTML).map(|h| html_to_text(&h).into()),
+        _ => None,
     };
+    let text = text.unwrap_or_default();
     if text.contains("-----BEGIN PGP MESSAGE-----") {
         return String::new();
     }
