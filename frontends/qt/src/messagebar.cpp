@@ -1,5 +1,7 @@
 #include "messagebar.h"
 
+#include "look.h"
+
 #include <QAbstractButton>
 #include <QEvent>
 #include <QHBoxLayout>
@@ -13,7 +15,7 @@ namespace tern {
 MessageBar::MessageBar(QWidget *parent) : QFrame(parent)
 {
     m_layout = new QHBoxLayout(this);
-    m_layout->setContentsMargins(8, 4, 6, 4);
+    m_layout->setContentsMargins(10, 6, 8, 6);
     m_layout->setSpacing(8);
     m_icon = new QLabel(this);
     m_text = new QLabel(this);
@@ -45,12 +47,6 @@ void MessageBar::changeEvent(QEvent *event)
     // here would change the palette again, endlessly).
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange)
         updateIcon();
-}
-
-static QColor mix(const QColor &a, const QColor &b, qreal t)
-{
-    return QColor::fromRgbF(a.redF() + (b.redF() - a.redF()) * t, a.greenF() + (b.greenF() - a.greenF()) * t,
-                            a.blueF() + (b.blueF() - a.blueF()) * t);
 }
 
 // Breeze's semantic colors; readable mixed into light or dark windows.
@@ -91,12 +87,12 @@ void MessageBar::updateIcon()
 
 void MessageBar::paintEvent(QPaintEvent *)
 {
-    const QColor window = palette().color(QPalette::Window);
+    const QColor window = palette().color(backgroundRole());
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    p.setPen(QPen(mix(window, accent(), 0.55), 1));
-    p.setBrush(mix(window, accent(), 0.14));
-    p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+    p.setPen(QPen(look::mix(window, accent(), 0.55), 1));
+    p.setBrush(look::mix(window, accent(), 0.14));
+    p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), look::Radius, look::Radius);
 }
 
 } // namespace tern

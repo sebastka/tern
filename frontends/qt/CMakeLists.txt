@@ -10,6 +10,7 @@ qt_add_executable(tern
     src/sievewindow.cpp
     src/sourcewindow.cpp
     src/delegates.cpp
+    src/look.cpp
     src/messagebar.cpp
     src/sound.cpp
     src/composewindow.cpp
@@ -21,6 +22,62 @@ qt_add_executable(tern
 qt_add_resources(tern "icons"
     PREFIX "/"
     FILES icons/fr.karlsen.Tern.svg)
+
+# Icons for desktops whose theme lacks them or can't be loaded (Qt's fallback
+# theme). One drawing in the text color each; two themes come out, for light
+# and dark windows. `<other name>=<drawing>` where names share one.
+set(TERN_ICON_ALIASES
+    archive-insert=mail-archive
+    dialog-password=password-copy
+    document-save-as=document-save
+    folder-documents=mail-archive
+    mail-folder-sent=mail-send
+    mail-forwarded=mail-forward
+    mail-mark-read=mail-read
+    mail-mark-unread=mail-unread
+    mail-replied=mail-reply-sender
+    text-plain=text-x-generic
+    user-trash=edit-delete
+    x-office-document=text-x-generic)
+file(GLOB TERN_ICON_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/icons/fallback/*.svg")
+set(TERN_ICON_DIR "${CMAKE_CURRENT_BINARY_DIR}/icon-themes")
+set(TERN_ICON_FILES "")
+foreach(theme IN ITEMS "tern;#3b4045" "tern-dark;#d5d8db")
+    list(GET theme 0 name)
+    list(GET theme 1 color)
+    file(CONFIGURE OUTPUT "${TERN_ICON_DIR}/${name}/index.theme" CONTENT
+"[Icon Theme]
+Name=${name}
+Comment=Built into Tern
+Directories=actions
+[actions]
+Size=24
+MinSize=8
+MaxSize=512
+Type=Scalable
+")
+    list(APPEND TERN_ICON_FILES "${TERN_ICON_DIR}/${name}/index.theme")
+    foreach(source IN LISTS TERN_ICON_SOURCES)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+        get_filename_component(icon "${source}" NAME_WE)
+        file(READ "${source}" svg)
+        string(REPLACE "currentColor" "${color}" svg "${svg}")
+        set(names ${icon})
+        foreach(alias IN LISTS TERN_ICON_ALIASES)
+            if(alias MATCHES "^(.+)=${icon}$")
+                list(APPEND names ${CMAKE_MATCH_1})
+            endif()
+        endforeach()
+        foreach(n IN LISTS names)
+            file(CONFIGURE OUTPUT "${TERN_ICON_DIR}/${name}/actions/${n}.svg" CONTENT "${svg}" @ONLY)
+            list(APPEND TERN_ICON_FILES "${TERN_ICON_DIR}/${name}/actions/${n}.svg")
+        endforeach()
+    endforeach()
+endforeach()
+qt_add_resources(tern "icon-themes"
+    PREFIX "/icon-themes"
+    BASE "${TERN_ICON_DIR}"
+    FILES ${TERN_ICON_FILES})
 
 target_include_directories(tern PRIVATE
     "${TERN_FFI_INCLUDE_DIR}"           # tern-ffi/src/lib.rs.h, rust/cxx.h

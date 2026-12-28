@@ -3,6 +3,7 @@
 #include "autocryptdialog.h"
 #include "composewindow.h"
 #include "delegates.h"
+#include "look.h"
 #include "messagelistmodel.h"
 #include "messageview.h"
 #include "sievewindow.h"
@@ -13,6 +14,7 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QDir>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -27,6 +29,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
+#include <QVBoxLayout>
 #include <QTreeView>
 #include <QWindow>
 
@@ -47,31 +50,28 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     m_settings = new QSettings(stateDir + QStringLiteral("/qt-%1.ini").arg(profile), QSettings::IniFormat, this);
 
     m_folderModel = new FolderModel(this);
-    m_folders = new QTreeView(this);
+    m_folders = new look::RowView(this);
     m_folders->setModel(m_folderModel);
     m_folders->setHeaderHidden(true);
-    m_folders->setUniformRowHeights(true);
     // Unread counts as badges; a lighter indent for deep hierarchies.
     m_folders->setItemDelegate(new BadgeDelegate(FolderModel::UnreadRole, m_folders));
-    m_folders->setIndentation(14);
-    // No frames around the panes: Breeze draws a frame line on each side of
-    // the scrollbar between them. The splitter alone separates the panes,
-    // as in current KDE apps.
-    m_folders->setFrameShape(QFrame::NoFrame);
+    m_folders->setIndentation(16);
+    m_folders->setTextElideMode(Qt::ElideRight);
+    // One surface with the toolbar; mail is on the lighter one.
+    m_folders->viewport()->setBackgroundRole(QPalette::Window);
     m_folders->setDragDropMode(QAbstractItemView::DropOnly);
     m_folders->setDropIndicatorShown(true);
     m_folders->setDefaultDropAction(Qt::MoveAction);
     connect(m_folders->selectionModel(), &QItemSelectionModel::currentChanged, this, &MainWindow::folderSelected);
 
     m_listModel = new MessageListModel(this);
-    m_list = new QTreeView(this);
+    m_list = new look::RowView(this);
+    m_list->setHeader(new look::ColumnHeader(m_list));
     m_list->setModel(m_listModel);
-    m_tableDelegate = m_list->itemDelegate();
+    m_tableDelegate = new TableDelegate(m_list);
     m_cardDelegate = new CardDelegate(m_listModel, m_list);
-    m_list->setFrameShape(QFrame::NoFrame);
     m_list->setRootIsDecorated(false);
     m_list->setUniformRowHeights(true);
-    m_list->setAllColumnsShowFocus(true);
     m_list->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_list->setDragEnabled(true);
     m_list->setDragDropMode(QAbstractItemView::DragOnly);
@@ -100,17 +100,42 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     connect(m_view, &MessageView::mailtoClicked, this,
             [this](const QUrl &url) { openMailto(QString::fromLatin1(url.toEncoded())); });
 
-    m_vsplit = new QSplitter(Qt::Vertical, this);
-    m_vsplit->addWidget(m_list);
+    // Above the list: the folder's name, and the quick filters
+    // (createActions()).
+    m_listPane = new QWidget(this);
+    m_listPane->setBackgroundRole(QPalette::Base);
+    m_listPane->setAutoFillBackground(true);
+    m_listTitle = new QLabel(m_listPane);
+    m_listTitle->setTextFormat(Qt::PlainText);
+    m_listTitle->setForegroundRole(QPalette::Text);
+    m_listTitle->setMinimumWidth(1);
+    QFont titleFont = m_listTitle->font();
+    titleFont.setWeight(QFont::DemiBold);
+    titleFont.setPointSizeF(titleFont.pointSizeF() * 1.2);
+    m_listTitle->setFont(titleFont);
+    m_listBar = new QHBoxLayout;
+    m_listBar->setContentsMargins(14, 8, 8, 6);
+    m_listBar->setSpacing(2);
+    m_listBar->addWidget(m_listTitle, 1);
+    auto *paneLayout = new QVBoxLayout(m_listPane);
+    paneLayout->setContentsMargins({});
+    paneLayout->setSpacing(0);
+    paneLayout->addLayout(m_listBar);
+    paneLayout->addWidget(m_list, 1);
+
+    m_vsplit = new look::Splitter(Qt::Vertical, this);
+    m_vsplit->addWidget(m_listPane);
     m_vsplit->addWidget(m_view);
     m_vsplit->setStretchFactor(1, 2);
-    m_hsplit = new QSplitter(Qt::Horizontal, this);
+    m_hsplit = new look::Splitter(Qt::Horizontal, this);
     m_hsplit->addWidget(m_folders);
     m_hsplit->addWidget(m_vsplit);
     m_hsplit->setStretchFactor(1, 4);
     setCentralWidget(m_hsplit);
 
     m_status = new QLabel(this);
+    m_status->setContentsMargins(8, 0, 0, 0);
+    statusBar()->setSizeGripEnabled(false);
     m_progress = new QProgressBar(this);
     m_progress->setMaximumWidth(220);
     m_progress->setTextVisible(true);
@@ -252,6 +277,7 @@ void MainWindow::createActions()
 
     QToolBar *tb = addToolBar(tr("Main"));
     tb->setObjectName(QStringLiteral("mainToolBar"));
+    tb->setMovable(false);
     tb->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     tb->addAction(sync);
     tb->addAction(newMsg);
@@ -269,10 +295,9 @@ void MainWindow::createActions()
     for (QAction *a : {sync, m_replyAllAct, m_forwardAct, m_archiveAct, m_deleteAct, m_flagAct})
         a->setPriority(QAction::LowPriority);
 
-    m_search = new QLineEdit(this);
+    m_search = new look::SearchField(this);
     m_search->setPlaceholderText(tr("Search messages…"));
-    m_search->setClearButtonEnabled(true);
-    m_search->setMaximumWidth(320);
+    m_search->setMaximumWidth(360);
     m_searchTimer = new QTimer(this);
     m_searchTimer->setSingleShot(true);
     m_searchTimer->setInterval(300);
@@ -282,17 +307,18 @@ void MainWindow::createActions()
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     tb->addWidget(spacer);
     // Quick filters: combine with each other and with the search text.
-    auto filter = [this, tb](const QString &icon, const QString &text, const QString &tip, bool ffi::ListFilter::*field) {
+    auto filter = [this](const QString &icon, const QString &text, const QString &tip, bool ffi::ListFilter::*field) {
         auto *a = new QAction(QIcon::fromTheme(icon), text, this);
         a->setCheckable(true);
         a->setToolTip(tip);
-        a->setPriority(QAction::LowPriority);
         connect(a, &QAction::toggled, this, [this, field](bool on) {
             m_filter.*field = on;
             reopenList();
         });
-        tb->addAction(a);
-        return a;
+        auto *button = new QToolButton(m_listPane);
+        button->setDefaultAction(a); // the text shows if there is no icon
+        button->setAutoRaise(true);
+        m_listBar->addWidget(button);
     };
     filter(QStringLiteral("mail-unread"), tr("Unread"), tr("Show only unread messages"), &ffi::ListFilter::unread);
     filter(QStringLiteral("flag"), tr("Flagged"), tr("Show only flagged messages"), &ffi::ListFilter::flagged);
@@ -489,9 +515,8 @@ bool MainWindow::applyListLayout()
             saveListLayout();
         if (!m_layoutApplied || wide != m_wide) {
             // The saved state has the direction, too: set it last.
-            if (!m_vsplit->restoreState(m_settings->value(splitterKey(wide)).toByteArray())
-                && (wide || m_layoutApplied))
-                m_vsplit->setSizes(wide ? QList<int>{500, 600} : QList<int>{300, 600});
+            if (!m_vsplit->restoreState(m_settings->value(splitterKey(wide)).toByteArray()))
+                m_vsplit->setSizes(wide ? QList<int>{500, 600} : QList<int>{360, 440});
             m_vsplit->setOrientation(wide ? Qt::Horizontal : Qt::Vertical);
             m_wide = wide;
         }
@@ -709,8 +734,19 @@ void MainWindow::showNotifiedMessage(const Key &key, qint64 folder, const QStrin
         selectRow(static_cast<int>(row), true);
 }
 
+void MainWindow::updateListTitle()
+{
+    const bool filtered = !m_search->text().trimmed().isEmpty() || m_filter.unread || m_filter.flagged
+                          || m_filter.attachments;
+    m_listTitle->setText(m_folderModel->data(m_folderModel->indexOf(m_folder), Qt::DisplayRole).toString());
+    m_list->setEmptyText(m_folder.account.isEmpty() ? QString()
+                         : filtered                 ? tr("No matching messages")
+                                                    : tr("No messages"));
+}
+
 void MainWindow::reopenList()
 {
+    updateListTitle();
     const QString role = m_folderModel->data(m_folderModel->indexOf(m_folder), FolderModel::FolderRoleName).toString();
     const bool allFolders = m_allFoldersAct->isChecked() && !m_search->text().trimmed().isEmpty();
     const bool outgoing = !allFolders && (role == u"sent" || role == u"drafts");

@@ -9,6 +9,7 @@
 #include <QMap>
 
 class QAbstractItemDelegate;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QProgressBar;
@@ -16,12 +17,14 @@ class QSettings;
 class QSplitter;
 class QTimer;
 class QToolButton;
-class QTreeView;
 
 namespace tern {
 
 class MessageListModel;
 class MessageView;
+namespace look {
+class RowView;
+}
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -51,6 +54,8 @@ private:
     void refreshFolders();
     void folderSelected();
     void reopenList();
+    // The folder shown, and what an empty list says.
+    void updateListTitle();
     // Per folder: scroll position and selected message, across restarts.
     void saveListPosition();
     void restoreListPosition();
@@ -92,9 +97,12 @@ private:
     QSettings *m_settings = nullptr;
 
     FolderModel *m_folderModel = nullptr;
-    QTreeView *m_folders = nullptr;
+    look::RowView *m_folders = nullptr;
     MessageListModel *m_listModel = nullptr;
-    QTreeView *m_list = nullptr;
+    look::RowView *m_list = nullptr;
+    QWidget *m_listPane = nullptr;
+    QHBoxLayout *m_listBar = nullptr;
+    QLabel *m_listTitle = nullptr;
     MessageView *m_view = nullptr;
     QSplitter *m_hsplit = nullptr;
     QSplitter *m_vsplit = nullptr;

@@ -514,8 +514,11 @@ the implementation deliberately does less than the architecture describes
   popup windows" comes from Qt's Wayland plugin when QtWebEngine grabs the
   mouse on a click. It is left alone: silencing it would hide that whole
   category of Qt Wayland warnings.
-- **Missing icon themes** (bare Hyprland, Xvfb): the message list falls back
-  to Unicode glyphs (★ ● ↩ 📎 🔒) when the theme has no mail icons.
+- **Look (`look.cpp`):** Tern paints its rows, column titles, search field, attachment chips and hairlines itself, with colors mixed from the desktop's palette. No style sheets (they switch off parts of the native style and don't follow palette changes) and no fixed colors, except for flags and the message bars. The accent color is a tint behind selected rows, so text and icons keep their colors there.
+- **Rows:** `look::RowView` paints selection and hover across the whole row; the delegates take these states out (`contentOption()`) and paint only contents. The base class gets a transparent highlight color, because it would paint a selected background too.
+- **Initials** have a color derived from the sender's name rather than the address: the list only knows the name, and both places must show the same color.
+- **Icons:** the desktop's theme first. What it lacks comes from a small built-in set (`icons/fallback`), which Qt uses as its fallback theme. CMake writes it out twice, for light and dark windows, because Qt doesn't recolor SVG files. This also helps where the system's Qt version differs from Tern's and its theme plugins don't load (see *Installing* in the README for why the versions should match). The Unicode glyphs in the list remain for a Qt without SVG support.
+- **Quick filters** sit above the list, next to the folder's name, because they belong to the list; the toolbar keeps actions and the search.
 - **Single-letter shortcuts** (A, M, S, T) only work while the message list
   has focus, so typing in the search field isn't hijacked. The reading keys (Space, N, P) work in the message too.
 - **Wide layout** turns the splitter between list and message. Splitter position and column widths are stored separately for each layout.

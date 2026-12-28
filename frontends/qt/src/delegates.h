@@ -18,13 +18,27 @@ public:
 
 private:
     QSize badgeSize(const QStyleOptionViewItem &option, quint32 count) const;
+    // Above an account: sets it off from the one before.
+    static int headingSpace(const QModelIndex &index);
     int m_countRole;
+};
+
+// Message list with columns, in a look::RowView.
+class TableDelegate : public QStyledItemDelegate {
+    Q_OBJECT
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override;
+
+protected:
+    void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override;
 };
 
 class MessageListModel;
 
-// Message list in card style: sender and date, below them the subject and the
-// beginning of the text. Expects a model with one column.
+// Message list in card style: the sender's initials, name and date, below them
+// the subject and the beginning of the text. Expects a model with one column.
 class CardDelegate : public QStyledItemDelegate {
     Q_OBJECT
 public:

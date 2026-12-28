@@ -9,6 +9,8 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFormLayout>
+#include <QTextDocument>
+#include <QFrame>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -204,6 +206,8 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
         e->setPlaceholderText(tr("Name <address>, …"));
 
     auto *form = new QFormLayout;
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(6);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->addRow(tr("From:"), m_from);
     form->addRow(tr("To:"), m_to);
@@ -225,6 +229,11 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     m_editors->addWidget(m_text);
     m_editors->addWidget(m_rich);
     m_editors->addWidget(m_preview);
+    // Edge to edge, with the text in line with the fields above.
+    for (QFrame *e : {static_cast<QFrame *>(m_text), static_cast<QFrame *>(m_rich), static_cast<QFrame *>(m_preview)})
+        e->setFrameShape(QFrame::NoFrame);
+    for (QTextDocument *d : {m_text->document(), m_rich->document(), m_preview->document()})
+        d->setDocumentMargin(12);
 
     m_attachments = new QListWidget(this);
     m_attachments->setMaximumHeight(80);
@@ -245,13 +254,19 @@ ComposeWindow::ComposeWindow(const ffi::Draft &draft, QWidget *parent) : QWidget
     layout->setSpacing(0);
     layout->addWidget(toolbar);
     auto *inner = new QVBoxLayout;
-    inner->setContentsMargins(8, 4, 8, 8);
+    inner->setContentsMargins(12, 8, 12, 6);
+    inner->setSpacing(8);
     inner->addLayout(form);
     inner->addWidget(m_attachments);
     inner->addWidget(m_richBar);
     inner->addWidget(m_markdownBar);
-    inner->addWidget(m_editors, 1);
     layout->addLayout(inner);
+    auto *line = new QFrame(this);
+    line->setFixedHeight(1);
+    line->setAutoFillBackground(true);
+    line->setBackgroundRole(QPalette::Mid);
+    layout->addWidget(line);
+    layout->addWidget(m_editors, 1);
 
     setBody(qs(draft.body), draft.format);
     m_initialBody = body();

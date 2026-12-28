@@ -1,8 +1,10 @@
 #include "messageview.h"
 
+#include "look.h"
 #include "messagebar.h"
 #include "sourcewindow.h"
 
+#include <QApplication>
 #include <QBuffer>
 #include <QCheckBox>
 #include <QDBusConnection>
@@ -22,6 +24,7 @@
 #include <QLabel>
 #include <QLocale>
 #include <QMenu>
+#include <QMimeDatabase>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
@@ -204,12 +207,17 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     // Header.
     m_header = new QWidget(this);
     auto *hl = new QVBoxLayout(m_header);
-    hl->setContentsMargins(8, 6, 8, 6);
+    hl->setContentsMargins(16, 12, 12, 12);
+    hl->setSpacing(8);
+    // One surface with the message below; layout() adds a hairline.
+    m_header->setBackgroundRole(QPalette::Base);
+    m_header->setForegroundRole(QPalette::Text);
+    m_header->setAutoFillBackground(true);
     auto *top = new QHBoxLayout;
     m_subject = new QLabel(m_header);
     QFont f = m_subject->font();
-    f.setBold(true);
-    f.setPointSizeF(f.pointSizeF() * 1.2);
+    f.setWeight(QFont::DemiBold);
+    f.setPointSizeF(f.pointSizeF() * 1.35);
     m_subject->setFont(f);
     m_subject->setWordWrap(true);
     // Else the longest word sets how narrow the window can be.
@@ -242,6 +250,11 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     m_sourceButton->setAutoRaise(true);
     m_sourceButton->setToolTip(tr("View the message as received (Ctrl+U)"));
     connect(m_sourceButton, &QToolButton::clicked, this, &MessageView::viewSource);
+    // Known by their icons; without an icon theme the text shows.
+    for (QToolButton *b : {m_plain, m_headersButton, m_sourceButton})
+        if (!b->icon().isNull())
+            b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    top->setSpacing(2);
     top->addWidget(m_subject, 1);
     top->addWidget(m_headersButton, 0, Qt::AlignTop);
     top->addWidget(m_sourceButton, 0, Qt::AlignTop);
@@ -253,8 +266,8 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     //                        to Ann, Bob, +3
     m_senderBlock = new QWidget(m_header);
     auto *sl = new QHBoxLayout(m_senderBlock);
-    sl->setContentsMargins(0, 2, 0, 2);
-    sl->setSpacing(10);
+    sl->setContentsMargins(0, 0, 4, 0);
+    sl->setSpacing(12);
     m_avatar = new QLabel(m_senderBlock);
     m_avatar->setFixedSize(40, 40);
     sl->addWidget(m_avatar, 0, Qt::AlignTop);
@@ -263,7 +276,7 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     auto *nameRow = new QHBoxLayout;
     m_senderName = new QLabel(m_senderBlock);
     QFont nf = m_senderName->font();
-    nf.setBold(true);
+    nf.setWeight(QFont::DemiBold);
     nf.setPointSizeF(nf.pointSizeF() * 1.05);
     m_senderName->setFont(nf);
     m_senderName->setTextFormat(Qt::PlainText);
@@ -293,11 +306,8 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     });
     lines->addWidget(m_recipients);
     sl->addLayout(lines, 1);
-    // Secondary lines in the palette's placeholder color, a bit smaller.
+    // Secondary lines: fainter (applyColors()) and a bit smaller.
     for (QLabel *l : {m_senderEmail, m_date, m_recipients}) {
-        QPalette p = l->palette();
-        p.setColor(QPalette::WindowText, p.color(QPalette::PlaceholderText));
-        l->setPalette(p);
         QFont f = l->font();
         f.setPointSizeF(f.pointSizeF() * 0.92);
         l->setFont(f);
@@ -338,6 +348,7 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     auto *files = new QWidget;
     m_attachmentLayout = new QHBoxLayout(files);
     m_attachmentLayout->setContentsMargins(0, 0, 0, 0);
+    m_attachmentLayout->setSpacing(8);
     m_attachmentBar->setWidget(files);
     files->setAutoFillBackground(false);
     m_attachmentBar->viewport()->setAutoFillBackground(false);
@@ -349,7 +360,12 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     layout->addWidget(m_header);
+    m_line = new QWidget(this);
+    m_line->setFixedHeight(1);
+    m_line->setAutoFillBackground(true);
+    layout->addWidget(m_line);
     layout->addWidget(m_web, 1);
+    applyColors();
     clear();
 }
 
@@ -389,8 +405,45 @@ void MessageView::clear()
     m_key = {};
     m_view.reset();
     m_header->hide();
+    m_line->hide();
     m_interceptor->setAllowRemote(false);
-    m_web->setHtml(QString());
+    showNote(tr("No message selected"));
+}
+
+void MessageView::showNote(const QString &text)
+{
+    const QPalette pal = QApplication::palette();
+    m_web->setHtml(QStringLiteral("<body style='margin:0;height:100vh;display:grid;place-items:center;"
+                                  "font:%1pt sans-serif;background:%2;color:%3'>%4</body>")
+                       .arg(QApplication::font().pointSizeF())
+                       .arg(pal.color(QPalette::Base).name(), look::faint(pal).name(), text.toHtmlEscaped()));
+}
+
+void MessageView::applyColors()
+{
+    const QPalette pal = QApplication::palette();
+    for (QLabel *l : {m_senderEmail, m_date, m_recipients}) {
+        QPalette p = pal;
+        p.setColor(QPalette::WindowText, look::faint(pal));
+        p.setColor(QPalette::Text, look::faint(pal));
+        l->setPalette(p);
+    }
+    QPalette p = pal;
+    p.setColor(QPalette::Window, look::line(pal));
+    m_line->setPalette(p);
+    // Behind a page while it loads: no white flash on dark desktops.
+    m_page->setBackgroundColor(pal.color(QPalette::Base));
+    if (m_view)
+        updateRecipients();
+    else
+        showNote(tr("No message selected"));
+}
+
+void MessageView::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::ApplicationPaletteChange && m_line)
+        applyColors();
 }
 
 QString MessageView::currentText() const { return m_view ? qs(m_view->text) : QString(); }
@@ -418,38 +471,6 @@ void MessageView::viewSource()
 }
 
 static QString escaped(const QString &s) { return s.toHtmlEscaped(); }
-
-// Initials on a circle whose color is derived from the address, so a
-// sender keeps the same color everywhere.
-static QPixmap avatar(const QString &name, const QString &email, int size, qreal dpr)
-{
-    QString initials;
-    for (const QString &word : name.split(u' ', Qt::SkipEmptyParts)) {
-        const QChar c = word.front();
-        if (c.isLetterOrNumber())
-            initials += c.toUpper();
-        if (initials.size() == 2)
-            break;
-    }
-    if (initials.isEmpty() && !email.isEmpty())
-        initials = email.front().toUpper();
-    const int hue = static_cast<int>(qHash(email.toLower()) % 360);
-    QPixmap pm(QSize(size, size) * dpr);
-    pm.setDevicePixelRatio(dpr);
-    pm.fill(Qt::transparent);
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setPen(Qt::NoPen);
-    p.setBrush(QColor::fromHsv(hue, 110, 175));
-    p.drawEllipse(QRectF(0, 0, size, size));
-    QFont f = p.font();
-    f.setBold(true);
-    f.setPixelSize(size * 2 / 5);
-    p.setFont(f);
-    p.setPen(Qt::white);
-    p.drawText(QRectF(0, 0, size, size), Qt::AlignCenter, initials);
-    return pm;
-}
 
 // A sender photo (PNG/JPEG/GIF, checked by the core) cropped to a circle.
 // Null if it can't be decoded or claims absurd dimensions (a small file
@@ -567,6 +588,12 @@ void MessageView::updateRecipients()
         else
             html += QStringLiteral(" &nbsp;<a href=\"toggle\">%1</a>").arg(tr("details"));
     }
+    // Rich text takes links from the application's palette, where they are
+    // plain blue without a color scheme.
+    const QPalette pal = QApplication::palette();
+    const QColor link = look::mix(pal.color(QPalette::Active, QPalette::Highlight), pal.color(QPalette::Text), 0.2);
+    html.replace(QStringLiteral("<a href=\"toggle\">"),
+                 QStringLiteral("<a href=\"toggle\" style=\"color:%1\">").arg(link.name()));
     m_recipients->setText(html);
 }
 
@@ -577,6 +604,7 @@ void MessageView::showMessage(const std::shared_ptr<ffi::MessageView> &view)
     m_key = key;
     m_view = view;
     m_header->show();
+    m_line->show();
 
     m_subject->setText(qs(view->subject).isEmpty() ? tr("(no subject)") : qs(view->subject));
     const QString senderName = qs(view->sender.name), senderEmail = qs(view->sender.email);
@@ -593,7 +621,7 @@ void MessageView::showMessage(const std::shared_ptr<ffi::MessageView> &view)
                                                static_cast<qsizetype>(view->avatar.size())),
                                     40, devicePixelRatioF());
     m_avatar->setPixmap(!pic.isNull() ? pic
-                                      : avatar(senderName, senderEmail.isEmpty() ? qs(view->from) : senderEmail, 40,
+                                      : look::avatar(senderName, senderEmail.isEmpty() ? qs(view->from) : senderEmail, 40,
                                                devicePixelRatioF()));
     const QDateTime when = QDateTime::fromSecsSinceEpoch(view->date).toLocalTime();
     m_date->setText(QLocale().toString(when, QLocale::ShortFormat));
@@ -670,16 +698,20 @@ void MessageView::showMessage(const std::shared_ptr<ffi::MessageView> &view)
         // Click opens; the arrow offers Save As.
         QMenu *menu = nullptr;
         if (shown++ < MaxButtons) {
-            auto *b = new QToolButton(m_attachmentBar->widget());
-            b->setText(QString(label).replace(u'&', QStringLiteral("&&")));
-            b->setIcon(QIcon::fromTheme(QStringLiteral("mail-attachment")));
-            b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            const QString type = qs(a.content_type);
+            const QMimeType mime = QMimeDatabase().mimeTypeForName(type);
+            const QIcon clip = QIcon::fromTheme(QStringLiteral("mail-attachment"));
+            auto *b = new look::Chip(mime.isValid() ? QIcon::fromTheme(mime.iconName(),
+                                                                       QIcon::fromTheme(mime.genericIconName(), clip))
+                                                    : clip,
+                                     shortened(name), QLocale().formattedDataSize(static_cast<qint64>(a.size)),
+                                     m_attachmentBar->widget());
             b->setToolTip(literal(tr("Open %1 (%2)").arg(name, qs(a.content_type))));
             menu = new QMenu(b);
             b->setMenu(menu);
-            b->setPopupMode(QToolButton::MenuButtonPopup);
             connect(b, &QToolButton::clicked, this, [this, index, name] { openAttachment(index, name); });
             m_attachmentLayout->addWidget(b);
+            b->show(); // else fitAttachmentBar() doesn't count it yet
         } else {
             if (!more) {
                 auto *b = new QToolButton(m_attachmentBar->widget());
@@ -688,6 +720,7 @@ void MessageView::showMessage(const std::shared_ptr<ffi::MessageView> &view)
                 b->setMenu(more);
                 b->setPopupMode(QToolButton::InstantPopup);
                 m_attachmentLayout->addWidget(b);
+                b->show();
             }
             menu = more->addMenu(QString(label).replace(u'&', QStringLiteral("&&")));
         }
@@ -730,8 +763,7 @@ void MessageView::load()
         return;
     if (m_view->body_missing) {
         m_interceptor->setAllowRemote(false);
-        m_web->setHtml(QStringLiteral("<p style='font-family:sans-serif;color:gray'>%1</p>")
-                           .arg(tr("Downloading message…").toHtmlEscaped()));
+        showNote(tr("Downloading message…"));
         return;
     }
     const bool plain = m_plain->isChecked();
