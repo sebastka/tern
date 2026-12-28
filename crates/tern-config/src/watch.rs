@@ -50,3 +50,35 @@ fn relevant(paths: &[PathBuf]) -> bool {
         !(name.starts_with('.') || name.ends_with('~') || name.ends_with(".swp"))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, elsewhere) = (dir.path().join("tern"), dir.path().join("new.toml"));
+        let (tx, rx) = mpsc::channel();
+        let _watcher = ConfigWatcher::spawn(&config, move || tx.send(()).unwrap()).unwrap();
+        let changed = || rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        let file = config.join("config.toml");
+
+        std::fs::write(&file, "a").unwrap();
+        assert!(changed(), "written");
+        std::fs::write(&elsewhere, "b").unwrap();
+        std::fs::rename(&elsewhere, &file).unwrap();
+        assert!(changed(), "replaced, as many editors do");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        assert!(changed(), "a link, as NixOS modules make");
+        std::fs::create_dir(config.join("work")).unwrap();
+        assert!(changed(), "a new profile");
+        std::fs::write(config.join("work/config.toml"), "c").unwrap();
+        assert!(changed(), "a file in it");
+
+        std::fs::read(config.join("work/config.toml")).unwrap();
+        std::fs::write(config.join(".config.toml.swp"), "d").unwrap();
+        assert!(rx.recv_timeout(DEBOUNCE * 3).is_err(), "reading and swap files don't count");
+    }
+}

@@ -1,12 +1,12 @@
 //! Extract the indexed [`Envelope`] from raw RFC 5322 header bytes.
 
-use mail_parser::{HeaderValue, Message, MessageParser, MimeHeaders, PartType};
+use mail_parser::{AddressList, ContentType, Message, MessageParser, TextList};
 
 use crate::model::{Address, Envelope};
 
 /// S/MIME encrypted, as far as the header tells: `smime-type` is optional, but
 /// signed messages in this format nearly always have it.
-pub fn is_smime_encrypted(ct: &mail_parser::ContentType<'_>) -> bool {
+pub fn is_smime_encrypted(ct: ContentType<'_>) -> bool {
     ct.ctype().eq_ignore_ascii_case("application")
         && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("pkcs7-mime") || s.eq_ignore_ascii_case("x-pkcs7-mime"))
         && !ct
@@ -14,52 +14,17 @@ pub fn is_smime_encrypted(ct: &mail_parser::ContentType<'_>) -> bool {
             .is_some_and(|t| t.eq_ignore_ascii_case("signed-data") || t.eq_ignore_ascii_case("certs-only"))
 }
 
-/// Parse a whole message. Always use this instead of mail-parser's `parse`:
-/// messages nested in thousands of others overflow the stack when dropped,
-/// which ends the process. `None` for these, and if there is nothing to parse.
+/// Parse a whole message. `None` if there is no header, or nothing at all.
+/// Hostile structure is bounded by the parser: 63 levels of parts and
+/// messages, 10,000 parts, 65,536 header fields. What is beyond stays unparsed
+/// in the last part.
 pub fn parse_message(raw: &[u8]) -> Option<Message<'_>> {
-    (!nested_too_deep(raw)).then(|| MessageParser::default().parse(raw)).flatten()
+    MessageParser::new().parse(raw)
 }
 
-/// Real mail has a few levels; 2 MiB of stack are enough for some 30,000.
-const MAX_LEVELS: usize = 200;
-
-fn nested_too_deep(raw: &[u8]) -> bool {
-    // Every level needs one of these words.
-    let words =
-        raw.windows(6).filter(|w| [&b"rfc822"[..], b"global", b"digest"].iter().any(|n| w.eq_ignore_ascii_case(n)));
-    if words.take(MAX_LEVELS + 1).count() <= MAX_LEVELS {
-        return false;
-    }
-    // Text can have them as well: have a look, with a stack for any depth.
-    // (Reserving that much address space costs nothing.)
-    let levels = || {
-        let msg = MessageParser::default().parse(raw);
-        let mut level: Vec<&Message<'_>> = msg.iter().collect();
-        let mut depth = 0;
-        while !level.is_empty() && depth <= MAX_LEVELS {
-            depth += 1;
-            level = level
-                .iter()
-                .flat_map(|m| &m.parts)
-                .filter_map(|p| match &p.body {
-                    PartType::Message(m) => Some(m),
-                    _ => None,
-                })
-                .collect();
-        }
-        depth
-    };
-    let stack = (raw.len() * 64).max(64 << 20);
-    let depth = std::thread::scope(|s| {
-        let t = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, levels).ok()?;
-        t.join().ok()
-    });
-    let deep = depth.is_none_or(|d| d > MAX_LEVELS);
-    if deep {
-        tracing::warn!("a message has too many messages inside each other");
-    }
-    deep
+/// The value of the last field called `name`, as written.
+pub fn raw_header<'a>(msg: &'a Message<'_>, name: &str) -> Option<&'a str> {
+    std::str::from_utf8(msg.headers().get(name)?.raw_value()).ok()
 }
 
 /// Text from a message, for a single line on the screen: without line breaks
@@ -78,7 +43,7 @@ pub fn visible(text: &str) -> String {
 /// Parse the header block of a message (also accepts a full message).
 /// `fallback_date` (INTERNALDATE) is used when `Date:` is missing or bogus.
 pub fn parse_envelope(raw: &[u8], fallback_date: Option<i64>) -> Envelope {
-    let Some(msg) = MessageParser::default().parse_headers(raw) else {
+    let Some(msg) = MessageParser::new().parse_headers(raw) else {
         return Envelope { date: fallback_date.unwrap_or(0), ..Default::default() };
     };
     let date = msg.date().map(|d| d.to_timestamp()).filter(|&t| t > 0).or(fallback_date).unwrap_or(0);
@@ -111,20 +76,13 @@ fn clean_id(s: &str) -> String {
     s.trim().trim_start_matches('<').trim_end_matches('>').to_owned()
 }
 
-fn text_list(v: &HeaderValue<'_>) -> Vec<String> {
-    match v {
-        HeaderValue::Text(t) => vec![clean_id(t)],
-        HeaderValue::TextList(l) => l.iter().map(|t| clean_id(t)).collect(),
-        _ => Vec::new(),
-    }
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect()
+fn text_list(v: Option<TextList<'_>>) -> Vec<String> {
+    v.into_iter().flat_map(|l| l.iter()).map(clean_id).filter(|s| !s.is_empty()).collect()
 }
 
-pub fn addresses_of(a: Option<&mail_parser::Address<'_>>) -> Vec<Address> {
+pub fn addresses_of(a: Option<AddressList<'_>>) -> Vec<Address> {
     let Some(a) = a else { return Vec::new() };
-    a.iter()
+    a.mailboxes()
         .filter_map(|addr| {
             Some(Address { name: addr.name().map(visible).filter(|n| !n.is_empty()), email: visible(addr.address()?) })
         })
@@ -162,18 +120,22 @@ Content-Type: multipart/mixed; boundary=xx\r\n\r\n";
 
     #[test]
     fn deeply_nested_messages() {
+        // Read, but not to any depth.
         for level in ["Content-Type:message/rfc822\n\n", "Content-Type: message / Global\n\n"] {
-            assert!(parse_message(level.repeat(38_000).as_bytes()).is_none());
-            assert!(parse_message(level.repeat(20).as_bytes()).is_some());
+            for levels in [20, 38_000] {
+                let raw = level.repeat(levels);
+                let msg = parse_message(raw.as_bytes()).unwrap();
+                assert_eq!(msg.messages().len(), levels.min(64), "{level:?}");
+            }
         }
         let digest: String =
             (0..30_000).map(|n| format!("Content-Type:multipart/digest;boundary={n}\n\n--{n}\n\n")).collect();
-        assert!(parse_message(digest.as_bytes()).is_none());
-        // Many side by side, and text about them, are fine.
+        assert!(parse_message(digest.as_bytes()).unwrap().parts().len() < 1000);
+        // Many side by side are fine.
         let part = "--x\nContent-Type: message/rfc822\n\nSubject: a\n\nb\n";
         let flat = format!("Content-Type: multipart/mixed; boundary=x\n\n{}--x--\n", part.repeat(1000));
-        assert_eq!(parse_message(flat.as_bytes()).unwrap().parts.len(), 1001);
-        assert!(parse_message(format!("Subject: a\n\n{}", "message/rfc822\n".repeat(5000)).as_bytes()).is_some());
+        let msg = parse_message(flat.as_bytes()).unwrap();
+        assert_eq!((msg.root().parts().count(), msg.messages().len()), (1001, 1001));
     }
 
     #[test]

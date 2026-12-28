@@ -469,7 +469,7 @@ mod tests {
         let m = mail_parser::MessageParser::default().parse(&raw).unwrap();
         assert!(m.body_text(0).unwrap().contains("**Grüße**"));
         assert!(m.body_html(0).unwrap().contains("<b>long"));
-        assert_eq!(m.attachment_count(), 1);
+        assert_eq!(m.attachments().len(), 1);
     }
 
     #[test]
@@ -488,7 +488,6 @@ mod tests {
             let m = mail_parser::MessageParser::default().parse(&inner).unwrap();
             assert_eq!(m.subject(), Some("Geheime Pläne"));
             assert_eq!(m.body_text(0).unwrap().trim_end(), "hello");
-            use mail_parser::MimeHeaders;
             assert_eq!(m.content_type().unwrap().attribute("hp"), Some("cipher"));
             let text = String::from_utf8(inner).unwrap();
             assert!(text.contains("\r\nHP-Outer: Subject: [...]\r\n"), "{text}");
@@ -516,10 +515,9 @@ mod tests {
         let m = mail_parser::MessageParser::default().parse(&raw).unwrap();
         assert_eq!(m.subject(), Some("Grüße"));
         assert!(m.body_text(0).unwrap().contains("Hej då = bye"));
-        let a = m.attachment(0).unwrap();
-        use mail_parser::MimeHeaders;
+        let a = m.attachments().next().unwrap();
         assert_eq!(a.attachment_name(), Some("räksmörgås.txt"));
-        assert_eq!(a.contents(), b"data");
-        assert_eq!(m.in_reply_to().as_text(), Some("p@x"));
+        assert_eq!(*a.decoded(), *b"data");
+        assert_eq!(m.in_reply_to().unwrap().last(), Some("p@x"));
     }
 }

@@ -9,11 +9,9 @@ use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
-use mail_parser::decoders::html::html_to_text;
-use mail_parser::{Message, MimeHeaders, PartType};
-use regex::Regex;
+use mail_parser::{Message, PartKind, html_to_text};
 use tantivy::collector::DocSetCollector;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{BooleanQuery, Occur, PhrasePrefixQuery, Query, RegexQuery};
@@ -196,12 +194,9 @@ impl BodyIndex {
 
 /// PGP/MIME or S/MIME, at any level.
 pub(crate) fn is_encrypted(msg: &Message<'_>) -> bool {
-    msg.parts.iter().any(|p| {
-        p.content_type().is_some_and(|c| {
-            (c.ctype().eq_ignore_ascii_case("multipart")
-                && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("encrypted")))
-                || tern_core::headers::is_smime_encrypted(c)
-        })
+    msg.root().parts().any(|p| {
+        p.is_content_type("multipart", "encrypted")
+            || p.content_type().is_some_and(tern_core::headers::is_smime_encrypted)
     })
 }
 
@@ -210,7 +205,7 @@ pub(crate) fn is_encrypted(msg: &Message<'_>) -> bool {
 fn indexed_text(raw: &[u8]) -> String {
     let Some(msg) = tern_core::headers::parse_message(raw) else { return String::new() };
     let mut out = msg.subject().unwrap_or_default().to_owned();
-    for a in [msg.from(), msg.to(), msg.cc()].into_iter().flatten().flat_map(|a| a.iter()) {
+    for a in [msg.from(), msg.to(), msg.cc()].into_iter().flatten().flat_map(|a| a.mailboxes()) {
         for s in [a.name(), a.address()].into_iter().flatten() {
             out.push('\n');
             out.push_str(s);
@@ -219,15 +214,9 @@ fn indexed_text(raw: &[u8]) -> String {
     if is_encrypted(&msg) {
         return out;
     }
-    let mut parts: Vec<_> = msg.text_body.iter().chain(&msg.html_body).copied().collect();
-    parts.sort_unstable();
-    parts.dedup();
-    for part in parts.into_iter().filter_map(|i| msg.parts.get(i as usize)) {
-        let text = match &part.body {
-            PartType::Text(t) => t.to_string(),
-            PartType::Html(h) => html_words(h),
-            _ => continue,
-        };
+    for part in msg.root().parts().filter(|p| p.in_text_body() || p.in_html_body()) {
+        let Some(text) = part.text() else { continue };
+        let text = if matches!(part.kind(), PartKind::Html) { html_to_text(&text).into() } else { text };
         if text.contains("-----BEGIN PGP MESSAGE-----") {
             continue;
         }
@@ -239,17 +228,6 @@ fn indexed_text(raw: &[u8]) -> String {
         out.truncate(end);
     }
     out
-}
-
-/// The text of an HTML part. Layout doesn't matter here, but words in
-/// neighboring blocks and table cells must not run together.
-pub(crate) fn html_words(html: &str) -> String {
-    static BLOCK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)</?(?:td|th|tr|div|p|li|h[1-6]|table|blockquote|br|hr)\b").expect("valid"));
-    // The end of the head may be left out; its text isn't shown.
-    static BODY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<body\b").expect("valid"));
-    let html = BLOCK.replace_all(html, " $0");
-    html_to_text(&BODY.replace(&html, "</head>$0"))
 }
 
 #[cfg(test)]

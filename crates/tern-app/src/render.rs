@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use mail_parser::{Message, MimeHeaders, PartType};
+use mail_parser::{AddressList, ContentType, HeaderValue, Message, MessagePart, PartKind, PartRole};
 use regex::Regex;
 use tern_core::headers::{parse_message, visible};
 use tern_pgp::smime::{CertSignature, CmsKind, cms_kind};
@@ -75,13 +75,13 @@ pub struct RenderOptions<'a> {
     pub url_base: String,
 }
 
-fn ct_is(part: &mail_parser::MessagePart<'_>, ty: &str, sub: &str) -> bool {
-    part.content_type()
-        .is_some_and(|c| c.ctype().eq_ignore_ascii_case(ty) && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case(sub)))
+fn ct_param<'a>(part: MessagePart<'a>, name: &str) -> Option<&'a str> {
+    part.content_type()?.attribute(name)
 }
 
-fn ct_param<'a>(part: &'a mail_parser::MessagePart<'_>, name: &str) -> Option<&'a str> {
-    part.content_type()?.attribute(name)
+/// `type/subtype`, in lowercase.
+pub(crate) fn mime_type(c: ContentType<'_>) -> String {
+    format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase()
 }
 
 /// Split the raw body of a multipart entity into its raw parts (RFC 2046):
@@ -200,30 +200,33 @@ fn cert_signature_state(sig: &CertSignature, sender: &str) -> (SignatureState, S
 
 /// The CMS object if `part` is an S/MIME message (RFC 8551 §3.2). Some
 /// programs send it as octet-stream, with only the file name to tell.
-fn cms_part<'a>(part: &'a mail_parser::MessagePart<'_>) -> Option<(&'a [u8], CmsKind)> {
+fn cms_part(part: MessagePart<'_>) -> Option<(Cow<'_, [u8]>, CmsKind)> {
     let named = || part.attachment_name().is_some_and(|n| n.to_ascii_lowercase().ends_with(".p7m"));
-    let smime = ct_is(part, "application", "pkcs7-mime")
-        || ct_is(part, "application", "x-pkcs7-mime")
-        || (ct_is(part, "application", "octet-stream") && named());
+    let smime = part.is_content_type("application", "pkcs7-mime")
+        || part.is_content_type("application", "x-pkcs7-mime")
+        || (part.is_content_type("application", "octet-stream") && named());
     let certs_only = ct_param(part, "smime-type").is_some_and(|t| t.eq_ignore_ascii_case("certs-only"));
-    let data = part.contents();
-    (smime && !certs_only).then(|| cms_kind(data)).flatten().map(|kind| (data, kind))
+    if !smime || certs_only {
+        return None;
+    }
+    let data = part.decoded();
+    cms_kind(&data).map(|kind| (data, kind))
 }
 
 /// Addresses as name + address (entries without an address are skipped).
-fn people(a: Option<&mail_parser::Address<'_>>) -> Vec<Person> {
+fn people(a: Option<AddressList<'_>>) -> Vec<Person> {
     a.map(|a| {
-        a.iter()
+        a.mailboxes()
             .filter_map(|x| Some(Person { name: visible(x.name().unwrap_or_default()), email: visible(x.address()?) }))
             .collect()
     })
     .unwrap_or_default()
 }
 
-pub(crate) fn addr_list(a: Option<&mail_parser::Address<'_>>) -> (String, Vec<String>) {
+pub(crate) fn addr_list(a: Option<AddressList<'_>>) -> (String, Vec<String>) {
     let Some(a) = a else { return (String::new(), Vec::new()) };
     let items: Vec<(String, String)> = a
-        .iter()
+        .mailboxes()
         .filter_map(|x| {
             let email = visible(x.address()?);
             let name = x.name().map(visible).unwrap_or_default();
@@ -245,25 +248,35 @@ pub(crate) fn addr_list(a: Option<&mail_parser::Address<'_>>) -> (String, Vec<St
     (display, full)
 }
 
-/// An attachment's content exactly as it was attached. mail-parser gives text
-/// parts converted to UTF-8 (lossily, without a charset), and for a nested
-/// message that isn't base64-encoded, the bytes of the whole outer message.
-pub(crate) fn attachment_bytes(msg: &Message<'_>, part: &mail_parser::MessagePart<'_>) -> Vec<u8> {
-    use mail_parser::Encoding;
-    use mail_parser::decoders::{base64::base64_decode, quoted_printable::quoted_printable_decode};
-    match &part.body {
-        PartType::Message(m) => m.raw_message().to_vec(),
-        PartType::Text(_) | PartType::Html(_) => {
-            let raw = msg.raw_message.get(part.offset_body as usize..part.offset_end as usize).unwrap_or_default();
-            match part.encoding {
-                Encoding::None => Some(raw.to_vec()),
-                Encoding::Base64 => base64_decode(raw),
-                Encoding::QuotedPrintable => quoted_printable_decode(raw),
-            }
-            .unwrap_or_else(|| part.contents().to_vec())
-        }
-        _ => part.contents().to_vec(),
+/// The HTML version of a text, if it has a file name: by RFC 8621 that makes it
+/// an attachment, but it is what the sender wants to be seen.
+fn named_html<'a>(msg: &'a Message<'_>) -> Option<MessagePart<'a>> {
+    let html = |p: &MessagePart<'_>| matches!(p.kind(), PartKind::Html);
+    if msg.html_body().any(|p| html(&p)) {
+        return None;
     }
+    msg.attachments().find(|p| {
+        html(p)
+            && !p.content_disposition().is_some_and(|d| d.is_attachment())
+            && p.parent().is_some_and(|m| m.is_content_type("multipart", "alternative"))
+    })
+}
+
+/// The parts of the HTML body, in order. Some may be plain text.
+pub(crate) fn html_parts<'a>(msg: &'a Message<'_>) -> impl Iterator<Item = MessagePart<'a>> {
+    let named = named_html(msg);
+    let parent = |p: MessagePart<'_>| p.parent().map(|m| m.id());
+    // In place of the plain version.
+    msg.html_body().map(move |p| named.filter(|n| parent(*n) == parent(p)).unwrap_or(p))
+}
+
+/// Everything in a message that isn't shown as its text: attachments, and also
+/// pictures between the texts, which only some programs show in place. Parts
+/// that no rule covers are included, so nothing in a message goes unnoticed.
+pub(crate) fn attachments<'a>(msg: &'a Message<'_>) -> impl Iterator<Item = MessagePart<'a>> {
+    let named = named_html(msg).map(|p| p.id());
+    let role = |p: &MessagePart<'_>| matches!(p.role(), PartRole::Attachment | PartRole::MediaBody | PartRole::Dropped);
+    msg.root().parts().filter(role).filter(move |p| Some(p.id()) != named)
 }
 
 /// Header fields shown at most; hostile mail can have any number.
@@ -274,18 +287,17 @@ const MAX_HEADER_CHARS: usize = 8192;
 /// The header fields of `msg` for the extended header view. Values are
 /// shown as written (unfolded), so Message-IDs, Received and dates stay
 /// exact; only values with RFC 2047 encoded words use the decoded form.
-pub fn header_fields(msg: &Message<'_>, raw: &[u8]) -> Vec<(String, String)> {
+pub fn header_fields(msg: &Message<'_>) -> Vec<(String, String)> {
     msg.headers()
         .iter()
         .take(MAX_HEADERS)
         .map(|h| {
-            let written = raw.get(h.offset_start as usize..h.offset_end as usize).unwrap_or_default();
-            let written = String::from_utf8_lossy(written).replace(['\r', '\n'], "");
-            let decoded = match &h.value {
+            let written = String::from_utf8_lossy(h.raw_value()).replace(['\r', '\n'], "");
+            let decoded = match h.value() {
                 _ if !written.contains("=?") => None,
-                mail_parser::HeaderValue::Text(t) => Some(t.to_string()),
-                mail_parser::HeaderValue::TextList(l) => Some(l.join(", ")),
-                mail_parser::HeaderValue::Address(a) => Some(addr_list(Some(a)).0),
+                HeaderValue::Text(t) => Some(t.to_owned()),
+                HeaderValue::TextList(l) => Some(l.iter().collect::<Vec<_>>().join(", ")),
+                HeaderValue::Address(a) => Some(addr_list(Some(a)).0),
                 _ => None,
             };
             let mut value = decoded.unwrap_or(written).trim().to_owned();
@@ -293,7 +305,7 @@ pub fn header_fields(msg: &Message<'_>, raw: &[u8]) -> Vec<(String, String)> {
                 value.truncate(cut);
                 value.push('…');
             }
-            (h.name.as_str().to_owned(), value)
+            (h.name().as_str().to_owned(), value)
         })
         .collect()
 }
@@ -306,11 +318,11 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
     let mut content: Vec<u8> = raw.to_vec();
     for _ in 0..4 {
         let Some(msg) = parse_message(&content) else { break };
-        let root = &msg.parts[0];
+        let root = msg.root_part();
         if let Some((cms, kind)) = cms_part(root) {
             if kind == CmsKind::Signed {
                 r.method.get_or_insert(CryptoMethod::Smime);
-                match crypto.gpgsm.verify_opaque(cms).await {
+                match crypto.gpgsm.verify_opaque(&cms).await {
                     Ok((inner, sig)) => {
                         (r.signature, r.signature_text) = cert_signature_state(&sig, &r.from_address);
                         if inner.is_empty() {
@@ -325,7 +337,7 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
             }
             (r.encrypted, r.method) = (true, Some(CryptoMethod::Smime));
             r.malleable |= kind == CmsKind::Enveloped;
-            match crypto.gpgsm.decrypt(cms).await {
+            match crypto.gpgsm.decrypt(&cms).await {
                 Ok(plain) => {
                     // A signature around the encrypted part may be from
                     // somebody who changed it. Only one inside counts.
@@ -340,14 +352,13 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
                 }
             }
         }
-        let children = match &root.body {
-            PartType::Multipart(c) => c.clone(),
-            _ => break,
-        };
-        if ct_is(root, "multipart", "encrypted") {
+        if !root.is_multipart() {
+            break;
+        }
+        let second = || root.children().nth(1).map(|p| p.decoded().into_owned());
+        if root.is_content_type("multipart", "encrypted") {
             (r.encrypted, r.method) = (true, Some(CryptoMethod::OpenPgp));
-            let data = children.get(1).and_then(|&i| msg.parts.get(i as usize)).map(|p| p.contents().to_vec());
-            match data {
+            match second() {
                 Some(ct) => match crypto.gpg.decrypt(&ct).await {
                     Ok(d) => {
                         // As above: only a signature inside counts.
@@ -366,7 +377,7 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
                 },
                 None => break,
             }
-        } else if ct_is(root, "multipart", "signed")
+        } else if root.is_content_type("multipart", "signed")
             && let Some(method) = ct_param(root, "protocol").and_then(|p| match p.to_ascii_lowercase().as_str() {
                 "application/pgp-signature" => Some(CryptoMethod::OpenPgp),
                 "application/pkcs7-signature" | "application/x-pkcs7-signature" => Some(CryptoMethod::Smime),
@@ -374,10 +385,8 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
             })
         {
             let Some(boundary) = ct_param(root, "boundary") else { break };
-            let body = &content[root.offset_body as usize..(root.offset_end as usize).min(content.len())];
-            let raw_parts = split_multipart(body, boundary);
-            let sig = children.get(1).and_then(|&i| msg.parts.get(i as usize)).map(|p| p.contents().to_vec());
-            match (raw_parts.first(), sig) {
+            let raw_parts = split_multipart(root.raw_body(), boundary);
+            match (raw_parts.first(), second()) {
                 (Some(signed), Some(sig)) => {
                     let signed = canonical_crlf(signed).into_owned();
                     r.method.get_or_insert(method);
@@ -410,7 +419,7 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
 /// [`unwrap_crypto`] and `r` what it found. Other fields inside are ignored:
 /// addresses always are what the servers saw.
 pub(crate) fn protected_subject<'a>(content: &'a Message<'_>, r: &Rendered) -> Option<&'a str> {
-    let root = content.parts.first()?;
+    let root = content.root_part();
     let protected = ct_param(root, "hp").is_some() || ct_param(root, "protected-headers").is_some();
     content.subject().filter(|_| protected && r.encrypted && !r.decryption_failed)
 }
@@ -427,7 +436,7 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
         date: outer.date().map(|d| d.to_timestamp()).unwrap_or(0),
         remote_allowed: opts.allow_remote,
         message_id: outer.message_id().map(str::to_owned),
-        headers: header_fields(&outer, raw),
+        headers: header_fields(&outer),
         ..Default::default()
     };
     (r.from, _) = addr_list(outer.from());
@@ -439,11 +448,7 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
     r.cc_people = people(outer.cc());
     // Quoted form: display names may contain commas.
     r.reply_to = addr_list(outer.reply_to().or(outer.from())).1.join(", ");
-    r.references = match outer.references() {
-        mail_parser::HeaderValue::Text(t) => vec![t.to_string()],
-        mail_parser::HeaderValue::TextList(l) => l.iter().map(|s| s.to_string()).collect(),
-        _ => Vec::new(),
-    };
+    r.references = outer.references().into_iter().flat_map(|l| l.iter()).map(str::to_owned).collect();
 
     let Some(content) = unwrap_crypto(raw, opts.crypto, &mut r).await else {
         r.text_doc = text_document(&r.text);
@@ -506,30 +511,24 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
     let shown: HashSet<String> =
         html.iter().flat_map(|h| CID.captures_iter(h)).map(|c| percent_decode(&c[1])).collect();
     // Only pictures: other files must not disappear by being mentioned.
-    let shown_inline = |p: &mail_parser::MessagePart<'_>| {
+    let shown_inline = |p: &MessagePart<'_>| {
         p.content_type().is_some_and(|c| c.ctype().eq_ignore_ascii_case("image"))
             && p.content_id().is_some_and(|cid| shown.contains(cid.trim_matches(['<', '>'])))
     };
-    for (n, a) in body.attachments().filter(|a| !shown_inline(a)).take(MAX_ATTACHMENTS).enumerate() {
+    for (n, a) in attachments(&body).filter(|a| !shown_inline(a)).take(MAX_ATTACHMENTS).enumerate() {
         let filename = a
             .attachment_name()
             .map(visible)
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| format!("attachment-{}", n + 1));
-        let content_type = a
-            .content_type()
-            .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
-            .unwrap_or_else(|| "application/octet-stream".into());
-        let data = attachment_bytes(&body, a);
+        let content_type = a.content_type().map(mime_type).unwrap_or_else(|| "application/octet-stream".into());
+        let data = a.decoded().into_owned();
         r.attachments.push((AttachmentInfo { index: n as u32, filename, content_type, size: data.len() as u64 }, data));
     }
-    for p in &body.parts {
+    for p in body.root().parts().filter(|p| !p.is_multipart()) {
         if let Some(cid) = p.content_id() {
-            let ct = p
-                .content_type()
-                .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
-                .unwrap_or_default();
-            r.cids.insert(cid.trim_matches(['<', '>']).to_owned(), (ct, p.contents().to_vec()));
+            let ct = p.content_type().map(mime_type).unwrap_or_default();
+            r.cids.insert(cid.trim_matches(['<', '>']).to_owned(), (ct, p.decoded().into_owned()));
         }
     }
 
@@ -556,23 +555,18 @@ const MAX_ATTACHMENTS: usize = 1000;
 
 static CID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcid:([^\s"'<>()]+)"#).expect("valid regex"));
 
-/// The parts that make up the body. There may be several, with attachments
-/// between them or a mailing list's footer at the end.
-fn body_parts<'a>(m: &'a Message<'_>, list: &'a [u32]) -> impl Iterator<Item = &'a mail_parser::MessagePart<'a>> {
-    list.iter().filter(|i| !m.attachments.contains(i)).filter_map(|&i| m.parts.get(i as usize))
-}
-
-/// The HTML body, if there is one.
+/// The HTML body, if there is one. There may be several parts, with
+/// attachments between them or a mailing list's footer at the end.
 fn body_html(m: &Message<'_>) -> Option<String> {
     let mut found = false;
     let mut out = String::new();
-    for p in body_parts(m, &m.html_body) {
-        match &p.body {
-            PartType::Html(h) => {
+    for p in html_parts(m) {
+        match p.kind() {
+            PartKind::Html => {
                 found = true;
-                out.push_str(h);
+                p.text_into(&mut out);
             }
-            PartType::Text(_) => {
+            PartKind::Text => {
                 out.push_str(&format!("<div style=\"white-space: pre-wrap\">{}</div>", escape(&part_text(p))));
             }
             _ => {}
@@ -582,24 +576,20 @@ fn body_html(m: &Message<'_>) -> Option<String> {
 }
 
 /// The text of a text or HTML part.
-fn part_text(p: &mail_parser::MessagePart<'_>) -> String {
-    match &p.body {
-        PartType::Text(t) => {
-            let ct = p.content_type();
-            let is_flowed = ct.and_then(|c| c.attribute("format")).is_some_and(|f| f.eq_ignore_ascii_case("flowed"));
-            let delsp = ct.and_then(|c| c.attribute("delsp")).is_some_and(|f| f.eq_ignore_ascii_case("yes"));
-            if is_flowed { unflow(t, delsp) } else { t.to_string() }
-        }
-        PartType::Html(h) => html2text::from_read(crate::format::limit_depth(h).as_bytes(), 80).unwrap_or_default(),
-        _ => String::new(),
+fn part_text(p: MessagePart<'_>) -> String {
+    let Some(text) = p.text() else { return String::new() };
+    if matches!(p.kind(), PartKind::Html) {
+        return html2text::from_read(crate::format::limit_depth(&text).as_bytes(), 80).unwrap_or_default();
     }
+    let is = |name, value: &str| ct_param(p, name).is_some_and(|v| v.eq_ignore_ascii_case(value));
+    if is("format", "flowed") { unflow(&text, is("delsp", "yes")) } else { text.into_owned() }
 }
 
 /// The text body; HTML-only messages are converted to text. format=flowed is
 /// decoded.
 pub(crate) fn body_text(m: &Message<'_>) -> String {
     let mut out = String::new();
-    for text in body_parts(m, &m.text_body).map(part_text).filter(|t| !t.is_empty()) {
+    for text in m.text_body().map(part_text).filter(|t| !t.is_empty()) {
         if !out.is_empty() {
             out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
         }
@@ -852,7 +842,7 @@ mod tests {
             Message-ID: <abc@example.org>\r\n\
             X-Custom: kept   as is\r\n\r\nbody\r\n";
         let msg = parse_message(&raw[..]).unwrap();
-        let h = header_fields(&msg, raw);
+        let h = header_fields(&msg);
         let get = |n: &str| h.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
         assert_eq!(h.len(), 5);
         assert_eq!(h[0].0, "Received");
@@ -896,6 +886,41 @@ PDF\r\n--m--\r\n";
     }
 
     #[tokio::test]
+    async fn pictures_nobody_shows_are_attachments() {
+        let crypto = Crypto::from(tern_pgp::Gpg::new("gpg"));
+        let opts = RenderOptions { crypto: &crypto, allow_remote: false, url_base: "tern-msg:/a/1".into() };
+        let raw = b"From: a@x.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n\
+--m\r\nContent-Type: text/plain\r\n\r\nbefore\r\n\
+--m\r\nContent-Type: image/png; name=photo.png\r\nContent-Disposition: inline\r\n\r\nPNG\r\n\
+--m\r\nContent-Type: text/plain\r\n\r\nafter\r\n--m--\r\n";
+        let r = render(raw, &opts).await;
+        assert_eq!(r.text, "before\n\nafter");
+        let names: Vec<_> = r.attachments.iter().map(|(a, d)| (a.filename.as_str(), d.as_slice())).collect();
+        assert_eq!(names, [("photo.png", &b"PNG"[..])]);
+        // The only part of the message.
+        let r = render(b"From: a@x.org\r\nContent-Type: image/png\r\n\r\nPNG", &opts).await;
+        assert_eq!(r.attachments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn html_with_a_file_name_is_shown() {
+        let crypto = Crypto::from(tern_pgp::Gpg::new("gpg"));
+        let opts = RenderOptions { crypto: &crypto, allow_remote: false, url_base: "tern-msg:/a/1".into() };
+        let mail = |disposition: &str| {
+            format!(
+                "From: a@x.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=m\r\n\r\n\
+                 --m\r\nContent-Type: text/plain\r\n\r\nplain\r\n\
+                 --m\r\nContent-Type: text/html; name=mail.html\r\n{disposition}\r\n<b>rich</b>\r\n--m--\r\n"
+            )
+        };
+        let r = render(mail("").as_bytes(), &opts).await;
+        assert!(r.html_doc.is_some_and(|h| h.contains("<b>rich</b>") && !h.contains("plain")));
+        assert_eq!((r.text.as_str(), r.attachments.len()), ("plain", 0));
+        let r = render(mail("Content-Disposition: attachment\r\n").as_bytes(), &opts).await;
+        assert_eq!((r.html_doc, r.attachments.len()), (None, 1));
+    }
+
+    #[tokio::test]
     async fn everything_is_shown() {
         let crypto = Crypto::from(tern_pgp::Gpg::new("gpg"));
         let opts = RenderOptions { crypto: &crypto, allow_remote: false, url_base: "tern-msg:/a/1".into() };
@@ -934,7 +959,7 @@ PDF\r\n--m--\r\n";
             assert!(r.text.contains("Hello") && r.html_doc.unwrap().contains("Hello"), "{tags}");
         }
         let r = render("Content-Type:message/rfc822\n\n".repeat(38_000).as_bytes(), &opts).await;
-        assert!(r.text.contains("message/rfc822"));
+        assert!(r.attachments.len() == 1 && r.attachments[0].1.starts_with(b"Content-Type:message/rfc822"));
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 

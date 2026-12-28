@@ -26,7 +26,7 @@ pub fn parse_addresses(input: &str) -> Result<Vec<Address>, String> {
     // (again) could bring back line breaks, for example.
     const BREAK: &str = "=\u{e000}?";
     let header = format!("To: {}\r\n\r\n", input.replace(char::is_control, " ").replace("=?", BREAK));
-    let msg = MessageParser::default().parse_headers(header.as_bytes()).ok_or("cannot parse addresses")?;
+    let msg = MessageParser::new().parse_headers(header.as_bytes()).ok_or("cannot parse addresses")?;
     let mut list = tern_core::headers::addresses_of(msg.to());
     for a in &mut list {
         a.name = a.name.take().map(|n| n.replace(BREAK, "=?"));
@@ -552,12 +552,12 @@ mod tests {
             ..Default::default()
         };
         let b = build(&d, &sender, &gpg, &Held::new(), None).await.unwrap();
-        let m = mail_parser::MessageParser::default().parse(&b.raw).unwrap();
+        let m = mail_parser::MessageParser::new().parse(&b.raw).unwrap();
         assert!(m.body_text(0).unwrap().contains("**bold** text"));
         assert!(m.body_html(0).unwrap().contains("<strong>bold</strong>"));
         let d = Draft { body: "<p>Hello <b>there</b><script>x()</script></p>".into(), format: BodyFormat::Html, ..d };
         let b = build(&d, &sender, &gpg, &Held::new(), None).await.unwrap();
-        let m = mail_parser::MessageParser::default().parse(&b.raw).unwrap();
+        let m = mail_parser::MessageParser::new().parse(&b.raw).unwrap();
         let html = m.body_html(0).unwrap();
         assert!(html.contains("<b>there</b>") && !html.contains("script"), "{html}");
         assert!(m.body_text(0).unwrap().contains("Hello"));
