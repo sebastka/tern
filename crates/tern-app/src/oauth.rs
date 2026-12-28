@@ -72,7 +72,7 @@ fn random() -> String {
 
 /// Unpredictable numbers, for secrets.
 pub(crate) fn fill_random(bytes: &mut [u8]) {
-    rustls::crypto::ring::default_provider().secure_random.fill(bytes).expect("system random numbers");
+    tern_imap::crypto_provider().secure_random.fill(bytes).expect("system random numbers");
 }
 
 fn challenge(verifier: &str) -> String {

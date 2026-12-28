@@ -36,16 +36,16 @@ html2text = "0.17"
 htmd = "0.5"
 idna = "1"
 jiff = "1"
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "rustls-native-certs", "ring", "pool"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "rustls-native-certs", "aws-lc-rs", "pool"] }
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 notify = "8"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 regex = "1"
-# Like ureq, it gets its TLS settings (ring, system certificates) from Tern.
+# Like ureq, it gets its TLS settings (aws-lc-rs, system certificates) from Tern.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "gzip"] }
 rustix = { version = "1", features = ["fs", "process"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 serde = { version = "1", features = ["derive"] }
@@ -55,7 +55,7 @@ tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "fs"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = "1.1"
 tracing = "0.1"

@@ -28,7 +28,7 @@ use tracing::{debug, info};
 
 use crate::conn::{Conn, Progress};
 
-pub use conn::tls_config;
+pub use conn::{crypto_provider, tls_config};
 
 /// Connection security.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
