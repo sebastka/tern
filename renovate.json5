@@ -8,8 +8,10 @@
   ],
 
   timezone: "Europe/Paris",
-  schedule: ["* 0-5 * * *"],
-  automergeSchedule: ["* 0-5 * * *"],
+  // The hosted app decides when it runs, sometimes only once a day: a window
+  // of a few hours can be missed every time.
+  schedule: ["at any time"],
+  automergeSchedule: ["at any time"],
   prHourlyLimit: 0,
   prConcurrentLimit: 10,
 
@@ -25,7 +27,7 @@
   // Cargo.lock and flake.lock.
   lockFileMaintenance: {
     enabled: true,
-    schedule: ["* 0-5 * * *"],
+    schedule: ["at any time"],
   },
   // flake.lock inputs. The NixOS release branch in flake.nix (nixos-26.11)
   // is moved to the next release by hand.
@@ -40,14 +42,6 @@
     {
       description: "Majors are reviewed by hand.",
       matchUpdateTypes: ["major"],
-      automerge: false,
-      labels: ["major"],
-    },
-    {
-      description: "In Cargo, a 0.x minor bump (0.40 -> 0.41) is semver-incompatible: treat it as a major.",
-      matchManagers: ["cargo"],
-      matchCurrentVersion: "<1.0.0",
-      matchUpdateTypes: ["minor"],
       automerge: false,
       labels: ["major"],
     },

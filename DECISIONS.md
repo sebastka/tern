@@ -63,12 +63,9 @@ the implementation deliberately does less than the architecture describes
   GitHub Actions, container images and `flake.lock` (Dependabot has no Nix
   support). *Changed:* Dependabot plus a monthly `update-flake-lock` workflow
   came first.
-  - Everything but majors merges itself once the required checks pass. In
-    Cargo a 0.x minor bump (0.40 -> 0.41) is breaking, so it counts as a major.
+  - Everything but majors merges itself once the required checks pass. *Changed:* that includes 0.x minor bumps in Cargo (0.40 -> 0.41), which may be breaking and first counted as majors. Each has its own pull request, and the checks decide.
   - Fresh releases wait 3 days; security fixes come at any time.
-  - Updates arrive at night (Europe/Paris), grouped: Rust crates, Actions,
-    container images, plus lock-file maintenance for `Cargo.lock` and
-    `flake.lock`.
+  - Updates arrive at any time, grouped: Rust crates, Actions, container images, plus lock-file maintenance for `Cargo.lock` and `flake.lock`. *Changed:* first only at night, but the hosted app chooses when it runs and never did so in those hours: no update was proposed for a month.
 - **Nix only:** Tern is built and distributed as a Nix flake. *Changed:*
   RPM (Fedora 44) and .deb (Debian 13) packages, with their CI builds, came
   first and were dropped: only the flake is used.
