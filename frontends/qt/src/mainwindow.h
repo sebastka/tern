@@ -155,6 +155,8 @@ private:
     QAction *m_forwardAct = nullptr;
     QAction *m_deleteAct = nullptr;
     QAction *m_archiveAct = nullptr;
+    // In the message: for the message shown.
+    QAction *m_archiveShownAct = nullptr;
     QAction *m_markReadAct = nullptr;
     QAction *m_markUnreadAct = nullptr;
     QAction *m_flagAct = nullptr;

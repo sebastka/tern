@@ -213,7 +213,7 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     m_header->setBackgroundRole(QPalette::Base);
     m_header->setForegroundRole(QPalette::Text);
     m_header->setAutoFillBackground(true);
-    auto *top = new QHBoxLayout;
+    m_titleRow = new QBoxLayout(QBoxLayout::LeftToRight);
     m_subject = new QLabel(m_header);
     QFont f = m_subject->font();
     f.setWeight(QFont::DemiBold);
@@ -254,12 +254,25 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     for (QToolButton *b : {m_plain, m_headersButton, m_sourceButton})
         if (!b->icon().isNull())
             b->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    top->setSpacing(2);
-    top->addWidget(m_subject, 1);
-    top->addWidget(m_headersButton, 0, Qt::AlignTop);
-    top->addWidget(m_sourceButton, 0, Qt::AlignTop);
-    top->addWidget(m_plain, 0, Qt::AlignTop);
-    hl->addLayout(top);
+    m_actionButtons = new QHBoxLayout;
+    m_actionButtons->setSpacing(2);
+    auto *buttons = new QHBoxLayout;
+    buttons->setSpacing(2);
+    // Right-aligned when below the subject (resizeEvent()).
+    buttons->addStretch(1);
+    buttons->addLayout(m_actionButtons);
+    // What to do with the message, then how to look at it.
+    buttons->addSpacing(8);
+    buttons->addWidget(m_headersButton);
+    buttons->addWidget(m_sourceButton);
+    buttons->addWidget(m_plain);
+    auto *buttonColumn = new QVBoxLayout;
+    buttonColumn->addLayout(buttons);
+    buttonColumn->addStretch(1);
+    m_titleRow->setSpacing(2);
+    m_titleRow->addWidget(m_subject, 1);
+    m_titleRow->addLayout(buttonColumn);
+    hl->addLayout(m_titleRow);
 
     // Sender block: [avatar] Name ............ date
     //                        address
@@ -453,6 +466,23 @@ QString MessageView::currentText() const { return m_view ? qs(m_view->text) : QS
 bool MessageView::showsAllHeaders() const { return m_headersButton->isChecked(); }
 
 void MessageView::setShowAllHeaders(bool on) { m_headersButton->setChecked(on); }
+
+void MessageView::addMessageAction(QAction *action)
+{
+    auto *button = new QToolButton(m_header);
+    button->setDefaultAction(action); // the text shows if there is no icon
+    button->setAutoRaise(true);
+    m_actionButtons->addWidget(button);
+}
+
+void MessageView::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    // In a narrow pane the buttons would leave no room for the subject.
+    const auto direction = width() < 460 ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight;
+    if (m_titleRow->direction() != direction)
+        m_titleRow->setDirection(direction);
+}
 
 void MessageView::updateHeaderView()
 {
