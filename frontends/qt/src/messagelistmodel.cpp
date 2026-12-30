@@ -174,6 +174,12 @@ static QString formatDate(qint64 ts, bool sectioned)
 
 QString MessageListModel::dateText(const Row &r) const { return formatDate(r.date, !m_headers.isEmpty()); }
 
+bool MessageListModel::dotInFlagColumn() const
+{
+    const int subject = sectionOf(Column::Subject);
+    return subject > 0 && m_columns[subject - 1] == Column::Flag;
+}
+
 QVariant MessageListModel::data(const QModelIndex &index, int role) const
 {
     if (coreIndex(index.row()) < 0) {
@@ -253,7 +259,7 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
         // One unread signal: an accent dot (plus bold text), not an icon on
         // every unread row.
         if (col == Column::Subject)
-            return unreadDot(QApplication::palette(), r->unread);
+            return dotInFlagColumn() ? QVariant() : unreadDot(QApplication::palette(), r->unread);
         if (col == Column::Flag) {
             if (r->flagged)
                 return QIcon::fromTheme(QStringLiteral("flag"), QIcon::fromTheme(QStringLiteral("emblem-important")));
@@ -275,6 +281,8 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
                 return QIcon::fromTheme(QStringLiteral("mail-attachment"));
         }
         return {};
+    case UnreadDotRole:
+        return col == Column::Flag && r->unread && dotInFlagColumn();
     case Qt::FontRole:
         if (r->unread) {
             QFont f;

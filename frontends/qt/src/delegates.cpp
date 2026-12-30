@@ -97,6 +97,24 @@ void TableDelegate::initStyleOption(QStyleOptionViewItem *option, const QModelIn
         option->palette.setColor(QPalette::Text, color.value<QColor>());
 }
 
+void TableDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const
+{
+    QStyledItemDelegate::paint(painter, option, index);
+    if (!index.data(MessageListModel::UnreadDotRole).toBool())
+        return;
+    // Alone in the middle of the cell, or small in the corner of the flag.
+    const bool alone = !index.data(Qt::DecorationRole).isValid() && index.data(Qt::DisplayRole).toString().isEmpty();
+    const QPointF middle = QRectF(option.rect).center();
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing);
+    painter->setPen(Qt::NoPen);
+    // Not the option's palette: RowView hides the highlight in it.
+    painter->setBrush(QApplication::palette().color(QPalette::Active, QPalette::Highlight));
+    const qreal radius = alone ? 4 : 3;
+    painter->drawEllipse(alone ? middle : middle + QPointF(7, -7), radius, radius);
+    painter->restore();
+}
+
 QSize TableDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const
 {
     QSize s = QStyledItemDelegate::sizeHint(option, index);

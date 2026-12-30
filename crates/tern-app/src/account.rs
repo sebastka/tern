@@ -279,9 +279,10 @@ async fn update_index(acc: Arc<AccountRt>, hub: Arc<Hub>) {
         acc.index_wake.notified().await;
         // More may follow at once.
         tokio::time::sleep(Duration::from_secs(1)).await;
+        hub.mail_stored();
         if acc.snippets.load(Ordering::Relaxed) {
             let (a, h) = (acc.clone(), hub.clone());
-            let update = move || crate::snippet::update(&a.store, &a.blobs, &a.stopped, || h.snippets_dirty(&a.id));
+            let update = move || crate::snippet::update(&a.store, &a.blobs, &a.stopped, || h.rows_dirty(&a.id));
             if let Ok(Err(e)) = tokio::task::spawn_blocking(update).await {
                 warn!(account = %acc.id, "snippets: {e}");
             }

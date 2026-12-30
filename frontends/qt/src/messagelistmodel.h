@@ -36,6 +36,8 @@ class MessageListModel : public QAbstractTableModel {
     Q_OBJECT
 public:
     using Column = ffi::ListColumn;
+    // The unread dot is drawn in this cell (bool).
+    static constexpr int UnreadDotRole = Qt::UserRole + 1;
     static constexpr auto MimeType = "application/x-tern-message-keys";
 
     explicit MessageListModel(QObject *parent = nullptr);
@@ -68,6 +70,9 @@ public:
 
     int rowCount(const QModelIndex &parent = {}) const override;
     int columnCount(const QModelIndex &parent = {}) const override;
+    // The dot goes into the flag column if that is right before the subject:
+    // a column of its own would only push the text to the right.
+    bool dotInFlagColumn() const;
     QVariant data(const QModelIndex &index, int role) const override;
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
     Qt::ItemFlags flags(const QModelIndex &index) const override;

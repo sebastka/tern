@@ -15,8 +15,10 @@ pub struct Dirty {
     pub folders: BTreeSet<(String, i64)>,
     /// Accounts whose full-text index changed.
     pub search: BTreeSet<String>,
-    /// Accounts with new snippets.
-    pub snippets: BTreeSet<String>,
+    /// Accounts with new snippets or decrypted subjects.
+    pub rows: BTreeSet<String>,
+    /// Messages were downloaded.
+    pub stored: bool,
     /// (account, folder label) → (done, total)
     pub progress: BTreeMap<(String, String), (u32, u32)>,
     pub bodies: Vec<MessageKey>,
@@ -67,11 +69,16 @@ impl Hub {
         });
     }
 
-    /// Rows of the message list have a snippet now.
-    pub fn snippets_dirty(&self, account: &str) {
+    /// Rows of the message list have a snippet or their real subject now.
+    pub fn rows_dirty(&self, account: &str) {
         self.with(|d| {
-            d.snippets.insert(account.to_owned());
+            d.rows.insert(account.to_owned());
         });
+    }
+
+    /// There may be new encrypted messages.
+    pub fn mail_stored(&self) {
+        self.with(|d| d.stored = true);
     }
 
     pub fn progress(&self, account: &str, folder: String, done: u32, total: u32) {

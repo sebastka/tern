@@ -259,7 +259,16 @@ fn drafts_to_be_encrypted_never_reach_the_disk_in_clear() {
     };
     assert_eq!(subject(&r), restored.subject);
     drop(r);
+    // After a restart, it is decrypted again without opening the message...
     let r = start(root.path());
+    until("the subject", || subject(&r) == restored.subject);
+    assert_eq!(leaks(), Vec::<PathBuf>::new());
+    drop(r);
+    // ...unless that is off.
+    let off = format!("[gpg]\nprogram = \"{}\"\n[ui.message_list]\ndecrypt_subjects = false\n", wrapper.display());
+    std::fs::write(config.join("tern.toml"), off).unwrap();
+    let r = start(root.path());
+    std::thread::sleep(Duration::from_secs(3));
     assert_eq!(subject(&r), "[...]");
     r.app.open_message(key.clone(), false);
     until("the decrypted subject", || r.app.list_rows(0, 1)[0].subject == restored.subject);

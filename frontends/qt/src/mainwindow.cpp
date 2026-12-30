@@ -571,7 +571,7 @@ bool MainWindow::applyListLayout()
             QList<look::ColumnHeader::Column> widths;
             for (const C c : columns) {
                 const bool icon = c == C::Flag || c == C::Attachment;
-                const int standard = icon ? 28 : c == C::Date ? 130 : c == C::Size ? 80 : wide ? 140 : 220;
+                const int standard = c == C::Flag ? 22 : icon ? 28 : c == C::Date ? 130 : c == C::Size ? 80 : wide ? 140 : 220;
                 // Bounded: the file could say anything.
                 const int width = icon ? standard : qBound(48, m_settings->value(widthKey(c, wide), standard).toInt(), 2000);
                 widths << look::ColumnHeader::Column{width, standard, icon};
@@ -659,6 +659,7 @@ void MainWindow::folderSelected()
     m_search->clear();
     m_search->blockSignals(false);
     reopenList();
+    m_list->horizontalScrollBar()->setValue(0);
     m_view->clear();
     restoreListPosition();
     updateActions();

@@ -11,6 +11,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmapCache>
+#include <QScrollBar>
 #include <QStyleHints>
 #include <QStyleOptionToolButton>
 
@@ -191,6 +192,13 @@ void RowView::paintEvent(QPaintEvent *event)
     QPainter p(viewport());
     p.setPen(faint(palette()));
     p.drawText(viewport()->rect().adjusted(16, 16, -16, -16), Qt::AlignCenter | Qt::TextWordWrap, m_emptyText);
+}
+
+void RowView::scrollTo(const QModelIndex &index, ScrollHint hint)
+{
+    const int x = horizontalScrollBar()->value();
+    QTreeView::scrollTo(index, hint);
+    horizontalScrollBar()->setValue(x);
 }
 
 void RowView::focusInEvent(QFocusEvent *event)

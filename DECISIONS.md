@@ -30,7 +30,7 @@ the implementation deliberately does less than the architecture describes
     - `nix build` and `nix flake check` on x86_64 and aarch64; on master
       pushes the same jobs export and attest the closure for `rc.yaml`
     - cargo-deny for advisories, bans, licenses and sources
-    - yamllint (strict, `.yamllint.yaml`) on every YAML file
+    - yamllint (strict, `.yamllint.yaml`) on every YAML file, installed from `.github/yamllint/requirements.txt` with hashes; Renovate updates it from `requirements.in`
   - **Release candidates** (`rc.yaml`): after CI passes on a master push,
     the closures CI built and tested are published, without building again,
     as a pre-release `v<version>-rc-<UTC yyyymmdd.hhmm of the commit>-<short hash>`.
@@ -262,6 +262,7 @@ the implementation deliberately does less than the architecture describes
 - **Encrypted subject (RFC 9788, `hp="cipher"`):** the encrypted part repeats the header fields, and the subject outside is `[...]`. The older `protected-headers="v1"` is written and read too, for other clients.
   - Only the subject is read from inside, and only from an encrypted message that marks it as protected. Addresses shown are always those the servers saw, so an encrypted message can't show a different sender.
   - `encrypt_subject = false` doesn't apply to replies to encrypted mail, which would repeat a subject that was hidden, nor to encrypted drafts.
+  - *Changed:* subjects are decrypted in the background, at start and when mail arrives, not only when a message is opened (`decrypt_subjects`, on by default). One message at a time, newest first, not in Junk. A key that can't be used (dialog cancelled, card missing) is not tried again until the user opens an encrypted message, so there is one dialog, not one per message. A message for somebody else's key is skipped. gpgsm doesn't tell the two apart, so any S/MIME failure counts as the first.
   - Learnt subjects are kept in memory by blob, never in SQLite. The outbox index is in clear too: it says "encrypted message".
   - No copy of the subject is added to the text for clients without support ("legacy display"): it would show twice elsewhere.
 

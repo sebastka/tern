@@ -171,7 +171,9 @@ reachable secret key for decrypting (keys on a smartcard count as reachable),
 and no secret signing key when `sign_by_default = true`. Encrypted mail also
 goes to your own key, so you can read your sent copies.
 
-With `encrypt_subject`, the real subject of an encrypted message is inside the encrypted part (RFC 9788), and servers only see `[...]`. So does a recipient whose mail program doesn't know this; Thunderbird does. Sender, recipients and date stay readable: they are needed for delivery. Replies to encrypted mail always protect the subject, whatever the setting. When reading, the message list shows `[...]` until you open the message; the real subject is kept in memory only, so the search doesn't find it.
+With `encrypt_subject`, the real subject of an encrypted message is inside the encrypted part (RFC 9788), and servers only see `[...]`. So does a recipient whose mail program doesn't know this; Thunderbird does. Sender, recipients and date stay readable: they are needed for delivery. Replies to encrypted mail always protect the subject, whatever the setting. When reading, Tern decrypts the subjects in the background, so the message list shows the real ones without opening the messages. They are kept in memory only, so this happens again at each start, and the search doesn't find them. Messages in Junk are left out.
+
+This means that the passphrase or PIN may be asked for when Tern starts. If you cancel, Tern doesn't ask again until you open an encrypted message. If your smartcard wants a touch for each message, you probably want `decrypt_subjects = false` in `[ui.message_list]`: the list then shows `[...]` until you open the message.
 
 ### Autocrypt
 
@@ -357,6 +359,7 @@ columns = ["flag", "subject", "correspondent", "date", "attachment"]   # not emp
 sort_by = "date"                    # any of the above; it doesn't have to be shown
 sort_order = "desc"                 # asc | desc
 group_by_date = true                # "Today", "Yesterday", "Last week", months… when sorted by date
+decrypt_subjects = true             # decrypt the subjects of encrypted mail in the background (see OpenPGP)
 
 [gpg]
 program = "gpg"

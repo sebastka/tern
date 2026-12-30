@@ -32,6 +32,9 @@
   // flake.lock inputs. The NixOS release branch in flake.nix (nixos-26.11)
   // is moved to the next release by hand.
   nix: { enabled: true },
+  // yamllint, as CI runs it: requirements.in, and the hashes with it.
+  "pip-compile": { managerFilePatterns: ["/^\\.github/yamllint/requirements\\.txt$/"] },
+  pip_requirements: { enabled: false },
   vulnerabilityAlerts: {
     labels: ["security"],
     schedule: ["at any time"],
@@ -74,16 +77,6 @@
       groupName: "Container images",
       matchDatasources: ["docker"],
       matchUpdateTypes: ["minor", "patch", "digest", "pin", "pinDigest"],
-    },
-  ],
-
-  customManagers: [
-    {
-      description: "yamllint version run by CI through pipx.",
-      customType: "regex",
-      managerFilePatterns: ["/^\\.github/workflows/.+\\.yaml$/"],
-      matchStrings: ["pipx run (?<depName>yamllint)==(?<currentValue>[\\d.]+)"],
-      datasourceTemplate: "pypi",
     },
   ],
 }
