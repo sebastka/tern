@@ -10,6 +10,7 @@
 #include "sievewindow.h"
 #include "sound.h"
 #include "sourcewindow.h"
+#include "tray.h"
 
 #include <QAction>
 #include <QApplication>
@@ -371,7 +372,7 @@ void MainWindow::createActions()
     file->addAction(sync);
     file->addSeparator();
     file->addAction(QIcon::fromTheme(QStringLiteral("application-exit")), tr("&Quit"), QKeySequence::Quit, this,
-                    &QWidget::close);
+                    &MainWindow::quit);
     QMenu *view = menuBar()->addMenu(tr("&View"));
     view->addAction(m_threadedAct);
     view->addSeparator();
@@ -599,7 +600,62 @@ bool MainWindow::applyListLayout()
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     saveState();
+    // Without a tray (it can disappear, too) there would be no way back.
+    if (!m_quitting && m_tray && QSystemTrayIcon::isSystemTrayAvailable()) {
+        event->ignore();
+        setHiddenInTray(true);
+        hide();
+        return;
+    }
+    // Composers may stay open; then the window can come back.
+    if (m_tray)
+        m_tray->hide();
     event->accept();
+}
+
+void MainWindow::quit()
+{
+    m_quitting = true;
+    setHiddenInTray(false);
+    close();
+    // Nothing was closed if the window was in the tray.
+    QTimer::singleShot(0, qApp, &quitIfNoWindow);
+}
+
+void MainWindow::applyTray()
+{
+    const bool wanted = core().close_to_tray();
+    if (wanted == (m_tray != nullptr))
+        return;
+    if (!wanted) {
+        delete std::exchange(m_tray, nullptr);
+        if (isHiddenInTray())
+            raiseFromOtherInstance({});
+        return;
+    }
+    m_tray = new TrayIcon(m_profile, this);
+    connect(m_tray, &TrayIcon::showRequested, this, [this] { raiseFromOtherInstance({}); });
+    connect(m_tray, &TrayIcon::toggleRequested, this, [this] {
+        if (isVisible() && !isMinimized() && isActiveWindow())
+            close();
+        else
+            raiseFromOtherInstance({});
+    });
+    connect(m_tray, &TrayIcon::composeRequested, this, &MainWindow::compose);
+    connect(m_tray, &TrayIcon::quitRequested, this, &MainWindow::quit);
+    updateTrayUnread();
+    m_tray->show();
+}
+
+void MainWindow::updateTrayUnread()
+{
+    if (!m_tray)
+        return;
+    // As in the accounts' badges: not Junk, Drafts...
+    quint32 unread = 0;
+    for (int i = 0; i < m_folderModel->rowCount(); ++i)
+        unread += m_folderModel->index(i, 0).data(FolderModel::UnreadRole).toUInt();
+    m_tray->setUnread(unread);
 }
 
 void MainWindow::raiseFromOtherInstance(const QString &activationToken)
@@ -609,6 +665,10 @@ void MainWindow::raiseFromOtherInstance(const QString &activationToken)
         qputenv("XDG_ACTIVATION_TOKEN", activationToken.toUtf8());
     setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
     show();
+    setHiddenInTray(false);
+    m_quitting = false;
+    if (m_tray)
+        m_tray->show();
     raise();
     activateWindow();
     if (QWindow *w = windowHandle())
@@ -621,6 +681,7 @@ void MainWindow::refreshFolders()
 {
     const FolderId current = m_folder;
     m_folderModel->refresh();
+    updateTrayUnread();
     m_folders->expandAll();
     if (!m_initialSelectionDone) {
         const FolderId last{m_settings->value(QStringLiteral("lastFolderAccount")).toString(),
@@ -1147,6 +1208,7 @@ void MainWindow::configChanged(const QStringList &issues)
     if (applyListLayout() && !m_folder.account.isEmpty())
         reopenList();
     applyMenuStyle();
+    applyTray();
     m_view->applyColorScheme();
     updateActions();
     m_issues = issues;

@@ -325,6 +325,7 @@ mod ffi {
         sender: Person,
         to_people: Vec<Person>,
         cc_people: Vec<Person>,
+        bcc_people: Vec<Person>,
         /// PNG/JPEG/GIF, empty if none.
         avatar: Vec<u8>,
         body_missing: bool,
@@ -417,6 +418,7 @@ mod ffi {
         fn wide_layout(self: &App) -> bool;
         fn menu_button(self: &App) -> bool;
         fn dark_html(self: &App) -> bool;
+        fn close_to_tray(self: &App) -> bool;
         /// 1 (Monday) to 7 (Sunday).
         fn set_week_start(self: &App, day: u8);
 
@@ -652,6 +654,7 @@ fn view_out(v: app::MessageView) -> MessageView {
         sender: person_out(v.sender),
         to_people: v.to_people.into_iter().map(person_out).collect(),
         cc_people: v.cc_people.into_iter().map(person_out).collect(),
+        bcc_people: v.bcc_people.into_iter().map(person_out).collect(),
         avatar: v.avatar,
         body_missing: v.body_missing,
         is_setup: v.setup.is_some(),
@@ -866,6 +869,10 @@ impl App {
 
     fn set_week_start(&self, day: u8) {
         self.0.set_week_start(day);
+    }
+
+    fn close_to_tray(&self) -> bool {
+        self.0.close_to_tray()
     }
 
     fn dark_html(&self) -> bool {

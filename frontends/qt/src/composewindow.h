@@ -26,6 +26,11 @@ namespace tern {
 // Quit with the last window, but not while a hidden composer is still sending
 // or saving. Replaces Qt's own rule, which only looks at visible windows.
 void quitWithLastWindow();
+// The main window is hidden in the system tray: don't quit without it.
+void setHiddenInTray(bool hidden);
+bool isHiddenInTray();
+// Quit unless a window is left, see above. For when no window was closed.
+void quitIfNoWindow();
 
 class ComposeWindow : public QWidget {
     Q_OBJECT

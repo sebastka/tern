@@ -14,6 +14,7 @@ qt_add_executable(tern
     src/look.cpp
     src/messagebar.cpp
     src/sound.cpp
+    src/tray.cpp
     src/composewindow.cpp
     src/mainwindow.cpp
     src/profilepicker.cpp

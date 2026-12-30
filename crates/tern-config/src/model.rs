@@ -47,7 +47,7 @@ pub enum AvatarLookup {
     #[default]
     Off,
     /// Only for messages whose remote content is allowed (`allow_senders`,
-    /// or "Load remote content" clicked).
+    /// or "Load" clicked for the message).
     Trusted,
     /// Every sender (once; results are cached).
     All,
@@ -119,6 +119,8 @@ pub struct UiConfig {
     pub menu: MenuStyle,
     /// Darken HTML mail when the desktop uses a dark theme.
     pub dark_html: bool,
+    /// Closing the main window hides it in the system tray instead of quitting.
+    pub close_to_tray: bool,
     pub message_list: MessageListConfig,
 }
 
@@ -151,6 +153,7 @@ impl Default for UiConfig {
             layout: WindowLayout::Classic,
             menu: MenuStyle::Bar,
             dark_html: false,
+            close_to_tray: false,
             message_list: MessageListConfig::default(),
         }
     }

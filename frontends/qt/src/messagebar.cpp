@@ -23,7 +23,7 @@ MessageBar::MessageBar(QWidget *parent) : QFrame(parent)
     // Contains what others wrote (names in keys): never as HTML.
     m_text->setTextFormat(Qt::PlainText);
     m_text->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_layout->addWidget(m_icon, 0, Qt::AlignTop);
+    m_layout->addWidget(m_icon, 0, Qt::AlignVCenter);
     m_layout->addWidget(m_text, 1);
     updateIcon();
 }
@@ -38,7 +38,13 @@ void MessageBar::setMessage(Kind kind, const QString &text)
     }
 }
 
-void MessageBar::addButton(QAbstractButton *button) { m_layout->addWidget(button, 0, Qt::AlignVCenter); }
+void MessageBar::addButton(QAbstractButton *button)
+{
+    // The button has space around its text already: with it, the bar is about
+    // as high as one with a line of text only.
+    m_layout->setContentsMargins(10, 2, 3, 2);
+    m_layout->addWidget(button, 0, Qt::AlignVCenter);
+}
 
 void MessageBar::changeEvent(QEvent *event)
 {

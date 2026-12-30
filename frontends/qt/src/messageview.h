@@ -109,7 +109,7 @@ private:
     void applyColors();
     void fitAttachmentBar();
     void updateHeaderView();
-    // "to Ann, Bob, +3", or every recipient when expanded.
+    // To, Cc and Bcc with addresses; the first few of each unless expanded.
     void updateRecipients();
     void saveAttachment(quint32 index, const QString &filename);
     void openAttachment(quint32 index, const QString &filename);

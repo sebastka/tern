@@ -33,6 +33,8 @@ pub struct Rendered {
     pub sender: Person,
     pub to_people: Vec<Person>,
     pub cc_people: Vec<Person>,
+    /// Drafts, and copies that some programs keep of what they sent.
+    pub bcc_people: Vec<Person>,
     /// Sanitized HTML document, if the message has an HTML part.
     pub html_doc: Option<String>,
     /// Plain text rendered as an HTML document.
@@ -473,6 +475,7 @@ pub async fn render(raw: &[u8], opts: &RenderOptions<'_>) -> Rendered {
     r.sender = people(outer.from()).into_iter().next().unwrap_or_default();
     r.to_people = people(outer.to());
     r.cc_people = people(outer.cc());
+    r.bcc_people = people(outer.bcc());
     // Quoted form: display names may contain commas.
     r.reply_to = addr_list(outer.reply_to().or(outer.from())).1.join(", ");
     r.references = outer.references().into_iter().flat_map(|l| l.iter()).map(str::to_owned).collect();
@@ -859,6 +862,19 @@ mod tests {
         // `overflow-wrap: anywhere` shrank table columns to one letter.
         let doc = html_document("<p>x</p>", false);
         assert!(doc.contains("overflow-wrap:break-word") && !doc.contains("anywhere"));
+    }
+
+    #[tokio::test]
+    async fn recipients_with_names_and_addresses() {
+        let raw = b"From: a@x.org\r\nTo: Ann <ann@x.org>, bob@x.org\r\nCc: Carl <carl@x.org>\r\n\
+            Bcc: =?utf-8?q?S=C3=A9b?= <seb@x.org>\r\n\r\nHi\r\n";
+        let crypto = Crypto::from(tern_pgp::Gpg::new("gpg"));
+        let opts = RenderOptions { crypto: &crypto, allow_remote: false, url_base: "tern-msg:/a/1".into() };
+        let r = render(raw, &opts).await;
+        let person = |name: &str, email: &str| Person { name: name.into(), email: email.into() };
+        assert_eq!(r.to_people, [person("Ann", "ann@x.org"), person("", "bob@x.org")]);
+        assert_eq!(r.cc_people, [person("Carl", "carl@x.org")]);
+        assert_eq!(r.bcc_people, [person("S\u{e9}b", "seb@x.org")]);
     }
 
     #[test]
