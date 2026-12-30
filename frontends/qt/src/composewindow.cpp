@@ -59,9 +59,13 @@ ffi::BodyFormat formatAt(int index)
 // Attachments that aren't files but come from the saved draft.
 const QLatin1String heldAttachment("tern-attachment:");
 
+bool hiddenInTray = false;
+
 // Composers are hidden while they send or save.
 bool anyWindowLeft()
 {
+    if (hiddenInTray)
+        return true;
     for (const QWidget *w : QApplication::topLevelWidgets()) {
         const auto *c = qobject_cast<const ComposeWindow *>(w);
         if ((w->isVisible() && w->testAttribute(Qt::WA_QuitOnClose)) || (c && c->busy()))
@@ -70,13 +74,17 @@ bool anyWindowLeft()
     return false;
 }
 
+} // namespace
+
+void setHiddenInTray(bool hidden) { hiddenInTray = hidden; }
+
+bool isHiddenInTray() { return hiddenInTray; }
+
 void quitIfNoWindow()
 {
     if (!anyWindowLeft())
         QCoreApplication::quit();
 }
-
-} // namespace
 
 void quitWithLastWindow()
 {

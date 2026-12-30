@@ -249,6 +249,8 @@ pub struct MessageView {
     pub sender: Person,
     pub to_people: Vec<Person>,
     pub cc_people: Vec<Person>,
+    /// Empty while the body is missing.
+    pub bcc_people: Vec<Person>,
     /// Sender picture (PNG/JPEG/GIF), empty if none; see `[avatars]`. A
     /// lookup started for this message arrives as `Event::AvatarReady`.
     pub avatar: Vec<u8>,

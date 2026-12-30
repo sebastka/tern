@@ -350,6 +350,7 @@ prefer_plain_text = false           # open messages that have both in plain text
 layout = "classic"                  # classic: message below the list | wide: message to the right of it
 menu = "bar"                        # bar: menu bar | button: one menu button in the toolbar (F10)
 dark_html = false                   # darken HTML mail while the desktop uses a dark theme
+close_to_tray = false               # closing the main window keeps Tern running in the system tray
 
 [ui.message_list]
 style = "table"                     # table: columns | cards: two lines per message, without `columns`
@@ -407,6 +408,8 @@ for `INBOX`, names are case-sensitive, as on the server.
 
 Tern watches at most 10 folders per account with IDLE, INBOX included, because each takes a connection and servers limit those. If `idle_folders` matches more, the rest are polled. Mail downloaded before its folder was excluded stays on disk. An excluded folder with other folders below it still shows as a heading; use `"Lists/*"` to hide those too.
 
+With `close_to_tray`, Tern has an icon in the system tray, with a dot while there is unread mail. Closing the main window hides it there: Tern still gets mail and notifies you. Click the icon or start Tern again to get the window back; Ctrl+Q or *Quit* in the icon's menu quits. On a desktop without a system tray, closing the window quits as usual. The minimize button isn't affected: on Wayland, applications aren't told when they are minimized.
+
 `dark_html` changes the colors of the mail itself, so some messages may look odd. Plain-text messages always follow the desktop's theme.
 
 To be notified everywhere except in a few folders (opt-out):
@@ -423,7 +426,7 @@ not merged: an account's `exclude_folders` replaces the one in tern.toml.
 Looking up a sender's picture tells their domain (or the avatar service)
 that you opened their mail, so `[avatars]` is off by default. `trusted`
 looks up only senders whose remote content you allow (`allow_senders`, or
-after "Load remote content"); `all` looks up every sender. Each address is
+after "Load" on "Remote content blocked"); `all` looks up every sender. Each address is
 looked up at most about once a month (once a week if nothing was found);
 pictures are cached in `~/.cache/tern/profiles/<profile>/avatars/`.
 

@@ -469,6 +469,11 @@ impl App {
         self.inner.global_config().ui.menu == tern_config::MenuStyle::Button
     }
 
+    /// `[ui] close_to_tray`: closing the main window hides it in the system tray.
+    pub fn close_to_tray(&self) -> bool {
+        self.inner.global_config().ui.close_to_tray
+    }
+
     /// `[ui] dark_html`: darken HTML mail while the desktop is dark.
     pub fn dark_html(&self) -> bool {
         self.inner.global_config().ui.dark_html
@@ -1371,6 +1376,7 @@ impl Inner {
                 sender: e.from.first().map(person).unwrap_or_default(),
                 to_people: e.to.iter().map(person).collect(),
                 cc_people: e.cc.iter().map(person).collect(),
+                bcc_people: Vec::new(),
                 // Not rendered yet, so remote content isn't known to be allowed:
                 // only a cached picture.
                 avatar: self.sender_avatar(e.from.first().map(|a| a.email.as_str()).unwrap_or_default(), false),
@@ -1416,6 +1422,7 @@ impl Inner {
             sender: r.sender.clone(),
             to_people: r.to_people.clone(),
             cc_people: r.cc_people.clone(),
+            bcc_people: r.bcc_people.clone(),
             avatar: self.sender_avatar(&r.sender.email, r.remote_allowed),
             body_missing: false,
             setup: r.setup.clone(),

@@ -263,7 +263,8 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
 
     // Sender block: [avatar] Name ............ date
     //                        address
-    //                        to Ann, Bob, +3
+    //                        To: Ann <ann@…>, Bob <bob@…>, +3 more
+    //                        Cc: …
     m_senderBlock = new QWidget(m_header);
     auto *sl = new QHBoxLayout(m_senderBlock);
     sl->setContentsMargins(0, 0, 4, 0);
@@ -325,8 +326,9 @@ MessageView::MessageView(QWidget *parent) : QWidget(parent)
     hl->addWidget(m_securityBar);
 
     m_remoteBar = new MessageBar(m_header);
-    m_remoteBar->setMessage(MessageBar::Information, tr("Remote content was blocked to protect your privacy."));
-    auto *load = new QPushButton(tr("Load remote content"), m_remoteBar);
+    m_remoteBar->setMessage(MessageBar::Information, tr("Remote content blocked"));
+    m_remoteBar->setToolTip(tr("Loading pictures from the internet can tell the sender when and where you read this."));
+    auto *load = new QPushButton(tr("Load"), m_remoteBar);
     connect(load, &QPushButton::clicked, this, [this] {
         if (m_key.valid())
             core().open_message(m_key.toFfi(), true);
@@ -504,12 +506,12 @@ static QPixmap photo(const QByteArray &data, int size, qreal dpr)
     return pm;
 }
 
-static QString personText(const ffi::Person &p, bool withAddress)
+static QString personText(const ffi::Person &p)
 {
-    const QString name = qs(p.name), email = qs(p.email);
+    const QString name = shortened(qs(p.name)), email = shortened(qs(p.email));
     if (name.isEmpty())
         return escaped(email);
-    return withAddress ? QStringLiteral("%1 &lt;%2&gt;").arg(escaped(name), escaped(email)) : escaped(name);
+    return QStringLiteral("%1 &lt;%2&gt;").arg(escaped(name), escaped(email));
 }
 
 void MessageView::importKey()
@@ -553,41 +555,31 @@ void MessageView::updateRecipients()
 {
     if (!m_view)
         return;
-    const auto &to = m_view->to_people;
-    const auto &cc = m_view->cc_people;
-    const qsizetype total = static_cast<qsizetype>(to.size() + cc.size());
-    if (total == 0) {
-        m_recipients->setText(QString());
-        return;
-    }
-    QString html;
-    if (m_recipientsExpanded) {
-        QStringList t, c;
-        for (const auto &p : to)
-            t << personText(p, true);
-        for (const auto &p : cc)
-            c << personText(p, true);
-        if (!t.isEmpty())
-            html += tr("To: %1").arg(t.join(QStringLiteral(", ")));
-        if (!c.isEmpty())
-            html += (html.isEmpty() ? QString() : QStringLiteral("<br>")) + tr("Cc: %1").arg(c.join(QStringLiteral(", ")));
-        html += QStringLiteral(" &nbsp;<a href=\"toggle\">%1</a>").arg(tr("less"));
-    } else {
-        // Up to two names, then a count; the link shows everything.
-        QStringList names;
-        for (const auto &p : to)
-            if (names.size() < 2)
-                names << personText(p, false);
-        for (const auto &p : cc)
-            if (names.size() < 2)
-                names << personText(p, false);
-        html = tr("to %1").arg(names.join(QStringLiteral(", ")));
-        const qsizetype more = total - names.size();
+    // One line per field, with addresses. Long lists are cut: they would push
+    // the message out of the window.
+    constexpr qsizetype MaxShown = 5;
+    QStringList fields;
+    bool isLong = false;
+    const auto add = [&](const QString &field, const rust::Vec<ffi::Person> &people) {
+        if (people.empty())
+            return;
+        QStringList shown;
+        for (const auto &p : people)
+            if (m_recipientsExpanded || shown.size() < MaxShown)
+                shown << personText(p);
+        const qsizetype more = static_cast<qsizetype>(people.size()) - shown.size();
         if (more > 0)
-            html += QStringLiteral(", <a href=\"toggle\">%1</a>").arg(tr("+%1 more").arg(more));
-        else
-            html += QStringLiteral(" &nbsp;<a href=\"toggle\">%1</a>").arg(tr("details"));
-    }
+            shown << QStringLiteral("<a href=\"toggle\">%1</a>").arg(tr("+%1 more").arg(more).replace(u' ', QChar::Nbsp));
+        isLong |= static_cast<qsizetype>(people.size()) > MaxShown;
+        // Not arg(): names may contain "%1".
+        fields << field + u' ' + shown.join(QStringLiteral(", "));
+    };
+    add(tr("To:"), m_view->to_people);
+    add(tr("Cc:"), m_view->cc_people);
+    add(tr("Bcc:"), m_view->bcc_people);
+    QString html = fields.join(QStringLiteral("<br>"));
+    if (m_recipientsExpanded && isLong)
+        html += QStringLiteral(" &nbsp;<a href=\"toggle\">%1</a>").arg(tr("less"));
     // Rich text takes links from the application's palette, where they are
     // plain blue without a color scheme.
     const QPalette pal = QApplication::palette();

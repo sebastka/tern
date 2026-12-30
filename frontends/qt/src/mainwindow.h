@@ -22,6 +22,7 @@ namespace tern {
 
 class MessageListModel;
 class MessageView;
+class TrayIcon;
 namespace look {
 class ColumnHeader;
 class RowView;
@@ -50,6 +51,11 @@ private:
     bool applyListLayout();
     // Menu bar, or a button in the toolbar (`[ui] menu`).
     void applyMenuStyle();
+    // The tray icon (`[ui] close_to_tray`).
+    void applyTray();
+    void updateTrayUnread();
+    // Closes the window even if closing would only hide it.
+    void quit();
     void saveColumnWidths();
 
     void refreshFolders();
@@ -139,6 +145,9 @@ private:
     QAbstractItemDelegate *m_cardDelegate = nullptr;
     ffi::ListColumn m_sortBy = ffi::ListColumn::Date;
     Qt::SortOrder m_sortOrder = Qt::DescendingOrder;
+
+    TrayIcon *m_tray = nullptr;
+    bool m_quitting = false;
 
     QAction *m_editDraftAct = nullptr;
     QAction *m_replyAct = nullptr;

@@ -808,6 +808,7 @@ encrypt_when_possible = true
         let t = tempfile::tempdir().unwrap();
         let ui = load_global(t.path()).unwrap().ui;
         assert_eq!((ui.message_list.style, ui.menu), (ListStyle::Table, MenuStyle::Bar));
+        assert!(!ui.close_to_tray, "opt-in");
         write(t.path(), "tern.toml", "[ui]\nmenu = \"button\"\n[ui.message_list]\nstyle = \"cards\"\n");
         let ui = load_global(t.path()).unwrap().ui;
         assert_eq!((ui.message_list.style, ui.menu), (ListStyle::Cards, MenuStyle::Button));
