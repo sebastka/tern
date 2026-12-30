@@ -14,7 +14,7 @@ use mail_parser::{AddressList, ContentType, HeaderValue, Message, MessagePart, P
 use regex::Regex;
 use tern_core::headers::{parse_message, visible};
 use tern_pgp::smime::{CertSignature, CmsKind, cms_kind};
-use tern_pgp::{Gpg, Signature, Trust};
+use tern_pgp::{Gpg, PgpError, Signature, Trust};
 
 use crate::crypto::Crypto;
 use crate::types::{AttachmentInfo, CryptoMethod, Person, SignatureState};
@@ -50,6 +50,8 @@ pub struct Rendered {
     /// Encrypted in a way that doesn't reveal changes (S/MIME with CBC).
     pub malleable: bool,
     pub decryption_failed: bool,
+    /// It failed because the secret key couldn't be used; it may work later.
+    pub key_refused: bool,
     /// `subject` comes from the encrypted part.
     pub subject_decrypted: bool,
     pub signature: SignatureState,
@@ -347,6 +349,8 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
                 }
                 Err(e) => {
                     r.decryption_failed = true;
+                    // gpgsm doesn't say why.
+                    r.key_refused = true;
                     r.text = format!("This message is encrypted and could not be decrypted.\n\n{e}");
                     return None;
                 }
@@ -371,6 +375,7 @@ pub(crate) async fn unwrap_crypto(raw: &[u8], crypto: &Crypto, r: &mut Rendered)
                     }
                     Err(e) => {
                         r.decryption_failed = true;
+                        r.key_refused = matches!(e, PgpError::KeyRefused(_) | PgpError::Spawn(..));
                         r.text = format!("This message is encrypted and could not be decrypted.\n\n{e}");
                         return None;
                     }
@@ -422,6 +427,28 @@ pub(crate) fn protected_subject<'a>(content: &'a Message<'_>, r: &Rendered) -> O
     let root = content.root_part();
     let protected = ct_param(root, "hp").is_some() || ct_param(root, "protected-headers").is_some();
     content.subject().filter(|_| protected && r.encrypted && !r.decryption_failed)
+}
+
+/// How a message is encrypted, by its outermost part.
+pub(crate) fn encryption(raw: &[u8]) -> Option<CryptoMethod> {
+    let msg = parse_message(raw)?;
+    let root = msg.root_part();
+    if root.is_content_type("multipart", "encrypted") {
+        return Some(CryptoMethod::OpenPgp);
+    }
+    cms_part(root).filter(|(_, kind)| *kind != CmsKind::Signed).map(|_| CryptoMethod::Smime)
+}
+
+/// The secret key can't be used now.
+pub(crate) struct KeyRefused;
+
+/// Only the protected subject of an encrypted message, if it has one.
+pub(crate) async fn hidden_subject(raw: &[u8], crypto: &Crypto) -> Result<Option<String>, KeyRefused> {
+    let mut r = Rendered::default();
+    let Some(content) = unwrap_crypto(raw, crypto, &mut r).await else {
+        return if r.key_refused { Err(KeyRefused) } else { Ok(None) };
+    };
+    Ok(parse_message(&content).and_then(|body| protected_subject(&body, &r).map(visible)))
 }
 
 /// Render a raw message. Never fails: problems are shown in the document.

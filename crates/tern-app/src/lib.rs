@@ -27,6 +27,7 @@ mod sieve;
 mod snippet;
 mod sort;
 mod source;
+mod subjects;
 mod time;
 mod tree;
 pub mod types;
@@ -154,6 +155,7 @@ struct Inner {
     /// Subjects learnt by decrypting, by blob. Like all decrypted content,
     /// only in memory.
     subjects: Mutex<HashMap<String, String>>,
+    subject_work: Mutex<subjects::Work>,
     drafts: Mutex<HashMap<String, OpenDraft>>,
 }
 
@@ -238,6 +240,7 @@ impl App {
             current: Mutex::new(None),
             remote_allowed: Mutex::new(HashSet::new()),
             subjects: Mutex::new(HashMap::new()),
+            subject_work: Mutex::default(),
             drafts: Mutex::new(HashMap::new()),
         });
         runtime.spawn(ticker(Arc::downgrade(&inner)));
@@ -341,6 +344,8 @@ impl App {
         inner.hub.emit(Event::ConfigChanged { issues });
         inner.hub.emit(Event::FolderTreeChanged);
         inner.check_keys();
+        // The accounts run already, but only now can they be found.
+        inner.hub.mail_stored();
         for acc in inner.accounts() {
             match acc.autosaves.list() {
                 Ok(ids) if !ids.is_empty() => {
@@ -917,6 +922,7 @@ impl App {
         *lock(&self.inner.list) = ListState::default();
         lock(&self.inner.cache).clear();
         lock(&self.inner.subjects).clear();
+        lock(&self.inner.subject_work).forget();
         // Autosaves may still be running: without the revisions, an outdated
         // one would replace a newer one or bring back a closed draft.
         for o in lock(&self.inner.drafts).values_mut() {
@@ -1090,6 +1096,8 @@ impl Inner {
                 let mut current = self.global.write().unwrap_or_else(|p| p.into_inner());
                 let changed = *current != g;
                 *current = g;
+                // It may ask to decrypt subjects now.
+                self.hub.mail_stored();
                 (changed, Vec::new())
             }
             Err(e) => {
@@ -1372,6 +1380,9 @@ impl Inner {
             return;
         }
         let Some(r) = self.render(&key).await else { return };
+        if r.encrypted && !r.decryption_failed {
+            self.key_works(r.method);
+        }
         // The user may have moved on while gpg was running.
         if lock(&self.current).as_ref() != Some(&key) {
             return;
@@ -2055,10 +2066,12 @@ async fn ticker(weak: Weak<Inner>) {
         if let Some(count) = changed_count {
             inner.hub.emit(Event::ListChanged { count });
         }
-        if changed_count.is_none()
-            && lock(&inner.list).folder.as_ref().is_some_and(|f| dirty.snippets.contains(&f.account))
+        if changed_count.is_none() && lock(&inner.list).folder.as_ref().is_some_and(|f| dirty.rows.contains(&f.account))
         {
             inner.hub.emit(Event::RowsChanged);
+        }
+        if dirty.stored {
+            inner.learn_subjects();
         }
         for ((account, folder), (done, total)) in dirty.progress {
             inner.hub.emit(Event::Progress { account, folder, done, total });
@@ -2115,6 +2128,60 @@ mod tests {
         let dir = tern_config::Dirs::rooted(root.path()).profile_data("test").join("local/drafts");
         assert_eq!(std::fs::read(dir.join("edited.json")).unwrap(), b"newer");
         assert!(!dir.join("sent.json").exists());
+    }
+
+    /// Not once per message: each would be a passphrase or PIN dialog.
+    #[test]
+    fn a_refused_key_is_asked_for_once() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = tern_config::Dirs::rooted(root.path());
+        let accounts = dirs.config.join("profiles/test/accounts");
+        std::fs::create_dir_all(&accounts).unwrap();
+        let server = "host = \"127.0.0.1\"\nport = 9\ntls = \"insecure-plaintext\"\nusername = \"me\"\npassword.command = \"echo x\"\n";
+        let config = format!("name = \"Me\"\nemail = \"me@example.org\"\n[imap]\n{server}[smtp]\n{server}");
+        std::fs::write(accounts.join("local.toml"), config).unwrap();
+        let (gpg, asked) = (root.path().join("gpg"), root.path().join("asked"));
+        let script = format!(
+            "#!/bin/sh\ncat > /dev/null\ncase \"$*\" in *--decrypt*) echo x >> {};; esac\n\
+             echo '[GNUPG:] ERROR pkdecrypt_failed 83886179' >&2\nexit 2\n",
+            asked.display()
+        );
+        std::fs::write(&gpg, script).unwrap();
+        std::fs::set_permissions(&gpg, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(dirs.config.join("tern.toml"), format!("[gpg]\nprogram = \"{}\"\n", gpg.display())).unwrap();
+        let asked = || std::fs::read_to_string(&asked).unwrap_or_default().lines().count();
+        let wait_for = |n: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while asked() < n {
+                assert!(std::time::Instant::now() < deadline, "gpg was asked {} times, not {n}", asked());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // Would it ask again?
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(asked(), n);
+        };
+
+        let app = App::with_dirs(dirs, |_| {});
+        app.open_profile("test").unwrap();
+        let acc = app.inner.account("local").unwrap();
+        let folder = acc.store.create_folder_local("INBOX", None).unwrap();
+        for i in 1..=3 {
+            let raw = format!(
+                "Subject: [...]\r\nMessage-ID: <{i}@x>\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n\
+                 --b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
+                 --b\r\nContent-Type: application/octet-stream\r\n\r\nsecret\r\n--b--\r\n"
+            );
+            let blob = acc.blobs.put(raw.as_bytes()).unwrap();
+            let envelope = tern_core::headers::parse_envelope(raw.as_bytes(), None);
+            acc.store.insert_local(folder, &blob, Flags::empty(), 1, &envelope).unwrap();
+        }
+        app.inner.hub.mail_stored();
+        wait_for(1);
+        app.inner.hub.mail_stored();
+        wait_for(1);
+        // The user opened an encrypted message, and it worked.
+        app.inner.key_works(Some(CryptoMethod::OpenPgp));
+        wait_for(2);
     }
 
     #[test]

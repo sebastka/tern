@@ -55,6 +55,8 @@ public:
 
     // Shown in the middle while there are no rows.
     void setEmptyText(const QString &text);
+    // Never sideways: Qt would scroll the whole cell into view.
+    void scrollTo(const QModelIndex &index, ScrollHint hint = EnsureVisible) override;
 
 protected:
     void drawRow(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override;

@@ -521,6 +521,20 @@ impl Store {
         Ok(self.conn().query_row("SELECT text FROM snippets WHERE blob = ?1", [blob], |r| r.get(0)).optional()?)
     }
 
+    /// Blobs of encrypted messages whose subject is one of `subjects`, those of
+    /// the newest messages first. Not in Junk: anybody can write to that.
+    pub fn encrypted_with_subject(&self, subjects: &[&str]) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let marks = vec!["?"; subjects.len()].join(", ");
+        let mut st = conn.prepare(&format!(
+            "SELECT blob FROM messages WHERE encrypted AND blob IS NOT NULL AND subject IN ({marks})
+             AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'junk')
+             GROUP BY blob ORDER BY max(date) DESC"
+        ))?;
+        let v = st.query_map(rusqlite::params_from_iter(subjects), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
     // ----------------------------------------------------------------- export
 
     /// All folders with all their messages, oldest first, as of one moment.
@@ -994,6 +1008,24 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn encrypted_messages_by_subject() {
+        let s = Store::open_in_memory().unwrap();
+        s.sync_folder_list(&[folder("INBOX", Some(FolderRole::Inbox)), folder("Spam", Some(FolderRole::Junk))])
+            .unwrap();
+        let id = |name: &str| s.folder_by_name(name).unwrap().unwrap().id;
+        let add = |name: &str, blob: &str, subject: &str, date: i64, encrypted: bool| {
+            let env = Envelope { subject: subject.into(), date, encrypted, ..Default::default() };
+            s.insert_local(id(name), blob, Flags::empty(), 1, &env).unwrap();
+        };
+        add("INBOX", "old", "[...]", 1, true);
+        add("INBOX", "new", "...", 2, true);
+        add("INBOX", "clear", "[...]", 3, false);
+        add("INBOX", "named", "Hello", 4, true);
+        add("Spam", "junk", "[...]", 5, true);
+        assert_eq!(s.encrypted_with_subject(&["[...]", "..."]).unwrap(), ["new", "old"]);
     }
 
     #[test]

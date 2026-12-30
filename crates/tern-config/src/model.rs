@@ -171,6 +171,10 @@ pub struct MessageListConfig {
     /// sorted by date.
     pub group_by_date: bool,
     pub style: ListStyle,
+    /// Decrypt the subjects of encrypted messages in the background, so the
+    /// list shows them before the messages are opened. Asks for the
+    /// passphrase or PIN when Tern starts.
+    pub decrypt_subjects: bool,
 }
 
 /// How a message looks in the list.
@@ -199,6 +203,7 @@ impl Default for MessageListConfig {
             sort_order: SortOrder::Desc,
             group_by_date: true,
             style: ListStyle::Table,
+            decrypt_subjects: true,
         }
     }
 }

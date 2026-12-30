@@ -31,6 +31,9 @@ pub enum PgpError {
     MissingCerts(String),
     #[error("decryption failed: {0}")]
     Decrypt(String),
+    /// Unlike `Decrypt`, it may work another time.
+    #[error("decryption failed: {0}")]
+    KeyRefused(String),
     #[error("{0} returned more than {MAX_OUTPUT_MB} MB: too large for a message")]
     TooLarge(String),
 }
@@ -121,6 +124,18 @@ pub fn parse_status(stderr: &[u8]) -> Vec<Status> {
             Status { keyword, args }
         })
         .collect()
+}
+
+/// There is a secret key for the message, but it can't be used: no passphrase or
+/// PIN given, smartcard missing or not touched.
+fn key_refused(st: &[Status]) -> bool {
+    /// `GPG_ERR_NO_SECKEY`; the upper bits say which part of GnuPG it was.
+    const NO_SECRET_KEY: u32 = 17;
+    st.iter().any(|s| {
+        s.keyword == "ERROR"
+            && s.args.first().is_some_and(|a| a == "pkdecrypt_failed")
+            && s.args.get(1).and_then(|c| c.parse::<u32>().ok()).is_some_and(|c| c & 0xffff != NO_SECRET_KEY)
+    })
 }
 
 /// Interpret signature statuses. Returns `None` if no signature was checked.
@@ -551,7 +566,12 @@ impl Gpg {
         let (out, signature) = self.run_checking(&["--decrypt"], ciphertext).await?;
         let has = |k: &str| out.status.iter().any(|s| s.keyword == k);
         if !has("DECRYPTION_OKAY") || has("DECRYPTION_FAILED") {
-            return Err(PgpError::Decrypt(self.explain_decrypt_failure(&out).await));
+            let reason = self.explain_decrypt_failure(&out).await;
+            return Err(if key_refused(&out.status) {
+                PgpError::KeyRefused(reason)
+            } else {
+                PgpError::Decrypt(reason)
+            });
         }
         Ok(Decrypted { plaintext: out.stdout, signature })
     }
@@ -892,6 +912,15 @@ impl KeyInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_keys() {
+        let refused = |line: &str| key_refused(&parse_status(line.as_bytes()));
+        assert!(refused("[GNUPG:] NO_SECKEY 03D4\n[GNUPG:] ERROR pkdecrypt_failed 67108949\n"), "no pinentry");
+        assert!(refused("[GNUPG:] ERROR pkdecrypt_failed 83886179\n"), "canceled");
+        assert!(!refused("[GNUPG:] NO_SECKEY 6DFB\n[GNUPG:] ERROR pkdecrypt_failed 33554449\n"), "somebody else's");
+        assert!(!refused("[GNUPG:] DECRYPTION_FAILED\n"));
+    }
 
     #[test]
     fn status_parsing() {
