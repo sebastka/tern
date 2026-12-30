@@ -76,6 +76,8 @@ valid configuration.
          └─ posteo.toml            # one file per account; "posteo" is its id
 ```
 
+To see the files inside Tern, click an account's name in the folder list, or use *Tools → Account Configuration* and *Tools → Global Configuration* (`tern.toml` and `profile.toml`). These windows follow changes, show what is wrong with a file, and have a button that opens it in your editor. A password typed into a file by mistake is masked there, and in error messages and the log.
+
 ### Account (`profiles/<profile>/accounts/<id>.toml`)
 
 ```toml
@@ -534,7 +536,7 @@ the terminal.
 | Ctrl+Q | Quit |
 
 Delete and the single-letter keys work while the message list has focus; Space, N and P also in the message. Messages can
-be dragged onto folders of the same account. Clicking an attachment opens it
+be dragged onto folders of the same account. Drag the borders between the column titles to resize the columns: Tern remembers the widths, separately for each `layout`, and the subject takes up the rest. Right-click the titles to reset them. Clicking an attachment opens it
 with its default application; the arrow next to it offers *Save As*.
 
 ## Development test environment

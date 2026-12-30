@@ -9,6 +9,7 @@ qt_add_executable(tern
     src/autocryptdialog.cpp
     src/sievewindow.cpp
     src/sourcewindow.cpp
+    src/configwindow.cpp
     src/delegates.cpp
     src/look.cpp
     src/messagebar.cpp

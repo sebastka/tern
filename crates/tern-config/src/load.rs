@@ -190,8 +190,11 @@ pub fn is_valid_id(s: &str) -> bool {
 fn read_toml<T: DeserializeOwned>(file: &Path) -> Result<T, ConfigIssue> {
     let text = fs::read_to_string(file)
         .map_err(|e| ConfigIssue { file: file.into(), message: format!("cannot read: {e}") })?;
-    toml::from_str(&text)
-        .map_err(|e| ConfigIssue { file: file.into(), message: e.to_string().trim_end().replace('\n', " ") })
+    // The message quotes the file, and it is logged.
+    toml::from_str(&text).map_err(|e| ConfigIssue {
+        file: file.into(),
+        message: crate::view::redact(&text, e.to_string()).trim_end().replace('\n', " "),
+    })
 }
 
 /// Load `tern.toml`. A missing file means all defaults.
@@ -663,6 +666,8 @@ encrypt_when_possible = true
         write(t.path(), "profiles/p/accounts/a.toml", &bad);
         let e = load_profile(t.path(), "p").unwrap_err();
         assert_eq!(e.0.len(), 1);
+        // The message ends up in the log.
+        assert!(e.to_string().contains("password") && !e.to_string().contains("hunter2"), "{e}");
     }
 
     #[test]

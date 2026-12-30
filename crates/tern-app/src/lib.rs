@@ -51,6 +51,7 @@ pub use crate::export::{ExportOptions, export_mail};
 use crate::hub::Hub;
 use crate::render::{RenderOptions, Rendered};
 pub use crate::types::*;
+pub use tern_config::{ConfigFile, ConfigSpan, ConfigToken};
 pub use tern_core::export::{ExportFormat, ExportReport};
 
 pub const URL_SCHEME: &str = "tern-msg";
@@ -386,6 +387,27 @@ impl App {
 
     pub fn config_issues(&self) -> Vec<String> {
         lock(&self.inner.profile).as_ref().map(ProfileState::all_issues).unwrap_or_default()
+    }
+
+    /// The config files as they are now, for display: the account's, or
+    /// tern.toml and profile.toml if `account` is empty.
+    pub fn config_files(&self, account: &str) -> Vec<ConfigFileView> {
+        let (profile, issues) = match lock(&self.inner.profile).as_ref() {
+            Some(p) => (p.name.clone(), p.all_issues()),
+            None => return Vec::new(),
+        };
+        let config = &self.inner.dirs.config;
+        let paths = if account.is_empty() {
+            vec![config.join("tern.toml"), config.join("profiles").join(&profile).join("profile.toml")]
+        } else {
+            tern_config::ConfigFile::account_path(config, &profile, account).into_iter().collect()
+        };
+        let view = |path: std::path::PathBuf| {
+            let prefix = format!("{}: ", path.display());
+            let problems = issues.iter().filter_map(|i| i.strip_prefix(&prefix)).map(str::to_owned).collect();
+            ConfigFileView { file: tern_config::ConfigFile::read(path), problems }
+        };
+        paths.into_iter().map(view).collect()
     }
 
     pub fn accounts(&self) -> Vec<AccountInfo> {
@@ -1109,6 +1131,10 @@ impl Inner {
             }
         }
         if !changed {
+            // Comments, for example: only the shown files are different.
+            let issues = state.all_issues();
+            drop(guard);
+            self.hub.emit(Event::ConfigChanged { issues });
             return;
         }
         if global_changed && let Some(profile) = &state.config {
@@ -2089,5 +2115,28 @@ mod tests {
         let dir = tern_config::Dirs::rooted(root.path()).profile_data("test").join("local/drafts");
         assert_eq!(std::fs::read(dir.join("edited.json")).unwrap(), b"newer");
         assert!(!dir.join("sent.json").exists());
+    }
+
+    #[test]
+    fn config_files_show_their_problems_but_no_secrets() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = tern_config::Dirs::rooted(root.path());
+        let profile = dirs.config.join("profiles/test");
+        std::fs::create_dir_all(profile.join("accounts")).unwrap();
+        std::fs::write(profile.join("profile.toml"), "# Nothing special\n").unwrap();
+        std::fs::write(profile.join("accounts/a.toml"), "[imap]\npassword = \"hunter2\"\n").unwrap();
+        let app = App::with_dirs(dirs, |_| {});
+        assert!(app.config_files("").is_empty(), "no profile is open");
+        app.open_profile("test").unwrap();
+
+        let global = app.config_files("");
+        let shown: Vec<_> = global.iter().map(|f| (f.file.exists, f.file.text.as_str(), f.problems.len())).collect();
+        assert_eq!(shown, [(false, "", 0), (true, "# Nothing special\n", 0)]);
+
+        let account = app.config_files("a");
+        assert_eq!(account.len(), 1);
+        assert_eq!(account[0].problems.len(), 1);
+        assert!(!format!("{account:?}").contains("hunter2"));
+        assert!(app.config_files("../profile").is_empty());
     }
 }

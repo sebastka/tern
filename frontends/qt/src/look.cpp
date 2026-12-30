@@ -1,5 +1,10 @@
 #include "look.h"
 
+#include <QContextMenuEvent>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QtMath>
+#include <algorithm>
 #include <QAction>
 #include <QApplication>
 #include <QHoverEvent>
@@ -101,6 +106,22 @@ void installIcons()
                      Qt::QueuedConnection);
 }
 
+QColor ink(const QPalette &palette, Ink ink)
+{
+    const bool dark = palette.color(QPalette::Base).lightness() < 128;
+    switch (ink) {
+    case Ink::Blue:
+        return dark ? QColor(0x7c, 0xb7, 0xff) : QColor(0x1d, 0x5f, 0xa8);
+    case Ink::Orange:
+        return dark ? QColor(0xff, 0xb8, 0x6c) : QColor(0xb3, 0x59, 0x00);
+    case Ink::Green:
+        return dark ? QColor(0x8f, 0xd1, 0x8f) : QColor(0x2e, 0x7d, 0x32);
+    case Ink::Purple:
+        return dark ? QColor(0xd7, 0xa6, 0xff) : QColor(0x7b, 0x3f, 0xa0);
+    }
+    return palette.color(QPalette::Text);
+}
+
 // ------------------------------------------------------------------- rows
 
 void contentOption(QStyleOptionViewItem *option)
@@ -172,6 +193,16 @@ void RowView::paintEvent(QPaintEvent *event)
     p.drawText(viewport()->rect().adjusted(16, 16, -16, -16), Qt::AlignCenter | Qt::TextWordWrap, m_emptyText);
 }
 
+void RowView::focusInEvent(QFocusEvent *event)
+{
+    // The base class would make the first row the current one, for example
+    // when a menu closes: that opens a message and marks it read.
+    if (currentIndex().isValid())
+        QTreeView::focusInEvent(event);
+    else
+        QWidget::focusInEvent(event);
+}
+
 bool RowView::viewportEvent(QEvent *event)
 {
     switch (event->type()) {
@@ -224,6 +255,193 @@ void ColumnHeader::paintEvent(QPaintEvent *event)
     p.fillRect(0, viewport()->height() - 1, viewport()->width(), 1, line(palette()));
     p.end();
     QHeaderView::paintEvent(event);
+    // Where to grab, only while the mouse is here: the list has no lines.
+    if (!m_hovered && !m_drag)
+        return;
+    QPainter over(viewport());
+    for (const Grip &g : grips())
+        over.fillRect(g.x, 6, 1, viewport()->height() - 13, line(palette()));
+}
+
+void ColumnHeader::setColumns(const QList<Column> &columns, int fill)
+{
+    m_drag.reset();
+    m_columns = columns;
+    m_fill = fill;
+    if (columns.isEmpty())
+        return;
+    setMinimumSectionSize(16);
+    // Not Interactive: QHeaderView would move the borders its own way.
+    setSectionResizeMode(QHeaderView::Fixed);
+    layOut();
+}
+
+int ColumnHeader::minimumWidth(int section) const { return section == m_fill ? 120 : 48; }
+
+QList<ColumnHeader::Grip> ColumnHeader::grips() const
+{
+    QList<Grip> grips;
+    if (m_columns.size() != count())
+        return grips;
+    const int n = count();
+    for (int i = 0; i + 1 < n; ++i) {
+        Grip g;
+        for (int j = i; j >= 0 && g.before < 0; --j)
+            if (!m_columns[j].fixed)
+                g.before = j;
+        for (int j = i + 1; j < n && g.after < 0; ++j)
+            if (!m_columns[j].fixed)
+                g.after = j;
+        if (g.before < 0 || g.after < 0)
+            continue;
+        g.x = sectionViewportPosition(i) + (isRightToLeft() ? 0 : sectionSize(i)) - 1;
+        grips << g;
+    }
+    return grips;
+}
+
+void ColumnHeader::apply(const QList<int> &widths)
+{
+    // Shrink first, so that the sum never needs a scroll bar.
+    for (const bool grow : {false, true})
+        for (int i = 0; i < widths.size(); ++i)
+            if (grow == (widths[i] > sectionSize(i)))
+                resizeSection(i, widths[i]);
+}
+
+void ColumnHeader::layOut()
+{
+    const int width = viewport()->width();
+    if (m_columns.isEmpty() || m_columns.size() != count() || width <= 0)
+        return;
+    QList<int> widths;
+    int others = 0;
+    int spare = 0; // what the others can give in a narrow window
+    for (int i = 0; i < m_columns.size(); ++i) {
+        widths << (i == m_fill ? 0 : m_columns[i].width);
+        others += widths[i];
+        if (i != m_fill && !m_columns[i].fixed)
+            spare += qMax(0, widths[i] - minimumWidth(i));
+    }
+    const int missing = qBound(0, others + minimumWidth(m_fill) - width, spare);
+    if (missing > 0) {
+        for (int i = 0; i < m_columns.size(); ++i) {
+            if (i == m_fill || m_columns[i].fixed)
+                continue;
+            const int take = qCeil(qreal(missing) * qMax(0, widths[i] - minimumWidth(i)) / spare);
+            widths[i] -= take;
+            others -= take;
+        }
+    }
+    widths[m_fill] = qMax(minimumWidth(m_fill), width - others);
+    apply(widths);
+}
+
+void ColumnHeader::drag(int x)
+{
+    int distance = isRightToLeft() ? m_dragX - x : x - m_dragX;
+    // The nearest column gives first, then the ones behind it.
+    const int step = distance > 0 ? 1 : -1;
+    const int from = distance > 0 ? m_drag->after : m_drag->before;
+    const int to = distance > 0 ? m_drag->before : m_drag->after;
+    distance = qAbs(distance);
+    QList<int> widths = m_dragWidths;
+    for (int i = from; i >= 0 && i < widths.size() && distance > 0; i += step) {
+        if (m_columns[i].fixed)
+            continue;
+        const int take = qBound(0, widths[i] - minimumWidth(i), distance);
+        widths[i] -= take;
+        widths[to] += take;
+        distance -= take;
+    }
+    apply(widths);
+}
+
+void ColumnHeader::resizeEvent(QResizeEvent *event)
+{
+    QHeaderView::resizeEvent(event);
+    if (!m_drag)
+        layOut();
+}
+
+bool ColumnHeader::viewportEvent(QEvent *event)
+{
+    if (event->type() == QEvent::Enter || event->type() == QEvent::Leave) {
+        m_hovered = event->type() == QEvent::Enter;
+        viewport()->update();
+    }
+    return QHeaderView::viewportEvent(event);
+}
+
+static constexpr int GripReach = 5;
+
+void ColumnHeader::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::LeftButton) {
+        const int x = event->position().toPoint().x();
+        for (const Grip &g : grips()) {
+            if (qAbs(g.x - x) > GripReach)
+                continue;
+            m_drag = g;
+            m_dragX = x;
+            m_dragWidths.clear();
+            for (int i = 0; i < count(); ++i)
+                m_dragWidths << sectionSize(i);
+            return;
+        }
+    }
+    QHeaderView::mousePressEvent(event);
+}
+
+void ColumnHeader::mouseMoveEvent(QMouseEvent *event)
+{
+    const int x = event->position().toPoint().x();
+    if (m_drag) {
+        drag(x);
+        return;
+    }
+    const QList<Grip> all = grips();
+    const bool near = std::any_of(all.begin(), all.end(), [x](const Grip &g) { return qAbs(g.x - x) <= GripReach; });
+    if (near)
+        viewport()->setCursor(Qt::SplitHCursor);
+    else
+        viewport()->unsetCursor();
+    QHeaderView::mouseMoveEvent(event);
+}
+
+void ColumnHeader::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (!m_drag) {
+        QHeaderView::mouseReleaseEvent(event);
+        return;
+    }
+    if (event->button() != Qt::LeftButton)
+        return;
+    m_drag.reset();
+    bool changed = false;
+    for (int i = 0; i < m_columns.size(); ++i)
+        changed |= sectionSize(i) != m_dragWidths[i];
+    if (changed) {
+        // All of them: a narrow window may show less than was asked for.
+        for (int i = 0; i < m_columns.size(); ++i)
+            if (i != m_fill && !m_columns[i].fixed)
+                m_columns[i].width = sectionSize(i);
+        Q_EMIT widthsChanged();
+    }
+    layOut();
+    viewport()->update();
+}
+
+void ColumnHeader::contextMenuEvent(QContextMenuEvent *event)
+{
+    QMenu menu(this);
+    QAction *reset = menu.addAction(tr("Reset Column Widths"));
+    if (menu.exec(event->globalPos()) != reset)
+        return;
+    for (Column &c : m_columns)
+        c.width = c.standardWidth;
+    layOut();
+    Q_EMIT widthsChanged();
 }
 
 void ColumnHeader::paintSection(QPainter *painter, const QRect &rect, int section) const

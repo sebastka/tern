@@ -64,7 +64,7 @@ bool anyWindowLeft()
 {
     for (const QWidget *w : QApplication::topLevelWidgets()) {
         const auto *c = qobject_cast<const ComposeWindow *>(w);
-        if (w->isVisible() || (c && c->busy()))
+        if ((w->isVisible() && w->testAttribute(Qt::WA_QuitOnClose)) || (c && c->busy()))
             return true;
     }
     return false;

@@ -268,6 +268,32 @@ mod ffi {
         Armor,
     }
 
+    enum ConfigToken {
+        Comment,
+        Table,
+        Key,
+        String,
+        Value,
+        Secret,
+        Error,
+    }
+
+    /// Position in `ConfigFile::text` in UTF-16 code units, as in QString.
+    struct ConfigSpan {
+        start: u32,
+        len: u32,
+        token: ConfigToken,
+    }
+
+    /// A config file for display, with secrets masked.
+    struct ConfigFile {
+        path: String,
+        exists: bool,
+        text: String,
+        spans: Vec<ConfigSpan>,
+        problems: Vec<String>,
+    }
+
     /// `found == false`: not downloaded yet (the download was requested).
     struct MessageSource {
         found: bool,
@@ -382,6 +408,8 @@ mod ffi {
         fn close_profile(self: &App);
         fn profile_name(self: &App) -> String;
         fn config_issues(self: &App) -> Vec<String>;
+        /// tern.toml and profile.toml, or the file of `account`.
+        fn config_files(self: &App, account: &str) -> Vec<ConfigFile>;
         fn accounts(self: &App) -> Vec<AccountInfo>;
         fn prefer_plain_text(self: &App) -> bool;
         fn threaded_by_default(self: &App) -> bool;
@@ -773,6 +801,30 @@ impl App {
 
     fn config_issues(&self) -> Vec<String> {
         self.0.config_issues()
+    }
+
+    fn config_files(&self, account: &str) -> Vec<ConfigFile> {
+        let span = |s: app::ConfigSpan| ConfigSpan {
+            start: s.start,
+            len: s.len,
+            token: match s.token {
+                app::ConfigToken::Comment => ConfigToken::Comment,
+                app::ConfigToken::Table => ConfigToken::Table,
+                app::ConfigToken::Key => ConfigToken::Key,
+                app::ConfigToken::String => ConfigToken::String,
+                app::ConfigToken::Value => ConfigToken::Value,
+                app::ConfigToken::Secret => ConfigToken::Secret,
+                app::ConfigToken::Error => ConfigToken::Error,
+            },
+        };
+        let view = |v: app::ConfigFileView| ConfigFile {
+            path: v.file.path.display().to_string(),
+            exists: v.file.exists,
+            text: v.file.text,
+            spans: v.file.spans.into_iter().map(span).collect(),
+            problems: v.file.read_error.into_iter().chain(v.problems).collect(),
+        };
+        self.0.config_files(account).into_iter().map(view).collect()
     }
 
     fn accounts(&self) -> Vec<AccountInfo> {
