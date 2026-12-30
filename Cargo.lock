@@ -3239,6 +3239,7 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "toml",
+ "toml_parser",
  "tracing",
 ]
 

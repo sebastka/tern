@@ -23,6 +23,7 @@ namespace tern {
 class MessageListModel;
 class MessageView;
 namespace look {
+class ColumnHeader;
 class RowView;
 }
 
@@ -49,7 +50,7 @@ private:
     bool applyListLayout();
     // Menu bar, or a button in the toolbar (`[ui] menu`).
     void applyMenuStyle();
-    void saveListLayout();
+    void saveColumnWidths();
 
     void refreshFolders();
     void folderSelected();
@@ -83,6 +84,8 @@ private:
     void viewSource();
     void editFilters();
     void showAutocrypt();
+    // The config file of an account, or the global ones if it is empty.
+    void showConfig(const QString &account);
     // Open the selected message of a Drafts folder in the composer.
     void editDraft();
     bool inDrafts() const;
@@ -100,6 +103,7 @@ private:
     look::RowView *m_folders = nullptr;
     MessageListModel *m_listModel = nullptr;
     look::RowView *m_list = nullptr;
+    look::ColumnHeader *m_header = nullptr;
     QWidget *m_listPane = nullptr;
     QHBoxLayout *m_listBar = nullptr;
     QLabel *m_listTitle = nullptr;

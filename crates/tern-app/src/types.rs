@@ -3,6 +3,7 @@
 //! directly.
 
 use serde::{Deserialize, Serialize};
+use tern_config::ConfigFile;
 
 /// Identifies a message: account id + local message id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -175,6 +176,14 @@ pub struct Person {
 pub struct HeaderField {
     pub name: String,
     pub value: String,
+}
+
+/// A config file for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFileView {
+    pub file: ConfigFile,
+    /// What is wrong with it.
+    pub problems: Vec<String>,
 }
 
 /// What a line of the message source is, for coloring.
@@ -509,7 +518,8 @@ pub enum Event {
         done: u32,
         total: u32,
     },
-    /// The configuration changed; `issues` is empty when it is valid.
+    /// The configuration files changed, if only in a comment; `issues` is
+    /// empty when they are valid.
     ConfigChanged {
         issues: Vec<String>,
     },

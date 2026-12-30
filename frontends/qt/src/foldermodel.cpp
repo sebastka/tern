@@ -155,7 +155,7 @@ QVariant FolderModel::data(const QModelIndex &index, int role) const
         // IMAP spells this one in capitals.
         return node.role == u"inbox" && node.name == u"INBOX" ? tr("Inbox") : node.name;
     case Qt::ToolTipRole:
-        return literal(isAccount ? node.name
+        return literal(isAccount ? tr("%1\nClick to see its configuration").arg(node.name)
                                  : tr("%1\n%2 messages, %3 unread").arg(node.path).arg(node.total).arg(node.unread));
     case Qt::DecorationRole:
         return roleIcon(node.role, isAccount);

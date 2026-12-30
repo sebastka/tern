@@ -2,6 +2,7 @@
 
 #include "autocryptdialog.h"
 #include "composewindow.h"
+#include "configwindow.h"
 #include "delegates.h"
 #include "look.h"
 #include "messagelistmodel.h"
@@ -63,10 +64,33 @@ MainWindow::MainWindow(const QString &profile, QWidget *parent) : QMainWindow(pa
     m_folders->setDropIndicatorShown(true);
     m_folders->setDefaultDropAction(Qt::MoveAction);
     connect(m_folders->selectionModel(), &QItemSelectionModel::currentChanged, this, &MainWindow::folderSelected);
+    // An account's name has nothing to open but its configuration.
+    connect(m_folders, &QTreeView::clicked, this, [this](const QModelIndex &idx) {
+        if (idx.parent().isValid())
+            return;
+        const QString account = m_folderModel->idAt(idx).account;
+        // The open folder stays the selected one.
+        if (const QModelIndex open = m_folderModel->indexOf(m_folder); open.isValid())
+            m_folders->setCurrentIndex(open);
+        showConfig(account);
+    });
+    m_folders->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_folders, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        const QModelIndex idx = m_folders->indexAt(pos);
+        if (!idx.isValid() || idx.parent().isValid())
+            return;
+        const QString account = m_folderModel->idAt(idx).account;
+        QMenu menu(this);
+        menu.addAction(QIcon::fromTheme(QStringLiteral("configure")), tr("Account Configuration"), this,
+                       [this, account] { showConfig(account); });
+        menu.exec(m_folders->viewport()->mapToGlobal(pos));
+    });
 
     m_listModel = new MessageListModel(this);
     m_list = new look::RowView(this);
-    m_list->setHeader(new look::ColumnHeader(m_list));
+    m_header = new look::ColumnHeader(m_list);
+    m_list->setHeader(m_header);
+    connect(m_header, &look::ColumnHeader::widthsChanged, this, &MainWindow::saveColumnWidths);
     m_list->setModel(m_listModel);
     m_tableDelegate = new TableDelegate(m_list);
     m_cardDelegate = new CardDelegate(m_listModel, m_list);
@@ -367,6 +391,13 @@ void MainWindow::createActions()
     QMenu *tools = menuBar()->addMenu(tr("&Tools"));
     tools->addAction(m_filtersAct);
     tools->addAction(m_autocryptAct);
+    tools->addSeparator();
+    tools->addAction(tr("Account Configuration"), this, [this] {
+        if (const QString account = composeAccount(); !account.isEmpty())
+            showConfig(account);
+    });
+    tools->addAction(QIcon::fromTheme(QStringLiteral("configure")), tr("Global Configuration"), this,
+                     [this] { showConfig({}); });
     QMenu *help = menuBar()->addMenu(tr("&Help"));
     help->addAction(tr("Configuration Problems…"), this, &MainWindow::showConfigIssues);
     help->addAction(tr("About Tern"), this, [this] {
@@ -433,14 +464,19 @@ void MainWindow::restoreState()
     m_allFoldersAct->setChecked(m_settings->value(QStringLiteral("searchAllFolders"), false).toBool());
     if (!m_settings->contains(QStringLiteral("geometry")))
         resize(1280, 820);
+    // Replaced by columnWidths.
+    m_settings->remove(QStringLiteral("listHeader"));
+    m_settings->remove(QStringLiteral("listHeaderWide"));
 }
+
+static QString splitterKey(bool wide) { return wide ? QStringLiteral("vsplitWide") : QStringLiteral("vsplit"); }
 
 void MainWindow::saveState()
 {
     m_settings->setValue(QStringLiteral("geometry"), saveGeometry());
     m_settings->setValue(QStringLiteral("windowState"), QMainWindow::saveState());
     m_settings->setValue(QStringLiteral("hsplit"), m_hsplit->saveState());
-    saveListLayout();
+    m_settings->setValue(splitterKey(m_wide), m_vsplit->saveState());
     m_settings->setValue(QStringLiteral("threaded"), m_threaded);
     m_settings->setValue(QStringLiteral("searchAllFolders"), m_allFoldersAct->isChecked());
     m_settings->setValue(QStringLiteral("allHeaders"), m_view->showsAllHeaders());
@@ -474,23 +510,26 @@ static QString columnName(MessageListModel::Column c)
     }
 }
 
-static QString splitterKey(bool wide) { return wide ? QStringLiteral("vsplitWide") : QStringLiteral("vsplit"); }
-
-// Column widths are kept per layout and column set, so switching them in the
-// config and back restores them.
-static QString headerKey(const QList<MessageListModel::Column> &columns, bool wide)
+// Per layout, and by name: other columns in the config don't lose the widths.
+static QString widthKey(MessageListModel::Column column, bool wide)
 {
-    QStringList names;
-    for (const auto c : columns)
-        names << columnName(c);
-    return (wide ? QStringLiteral("listHeaderWide/") : QStringLiteral("listHeader/")) + names.join(u'-');
+    return (wide ? QStringLiteral("columnWidthsWide/") : QStringLiteral("columnWidths/")) + columnName(column);
 }
 
-void MainWindow::saveListLayout()
+void MainWindow::saveColumnWidths()
 {
-    m_settings->setValue(splitterKey(m_wide), m_vsplit->saveState());
-    if (!m_listModel->columns().isEmpty())
-        m_settings->setValue(headerKey(m_listModel->columns(), m_wide), m_list->header()->saveState());
+    const auto columns = m_listModel->columns();
+    const auto widths = m_header->columns();
+    if (columns.size() != widths.size())
+        return; // cards
+    for (qsizetype i = 0; i < columns.size(); ++i) {
+        if (widths[i].fixed || i == m_header->fillColumn())
+            continue;
+        if (widths[i].width == widths[i].standardWidth)
+            m_settings->remove(widthKey(columns[i], m_wide));
+        else
+            m_settings->setValue(widthKey(columns[i], m_wide), widths[i].width);
+    }
 }
 
 bool MainWindow::applyListLayout()
@@ -512,7 +551,7 @@ bool MainWindow::applyListLayout()
     QHeaderView *h = m_list->header();
     if (!sameColumns) {
         if (m_layoutApplied)
-            saveListLayout();
+            m_settings->setValue(splitterKey(m_wide), m_vsplit->saveState());
         if (!m_layoutApplied || wide != m_wide) {
             // The saved state has the direction, too: set it last.
             if (!m_vsplit->restoreState(m_settings->value(splitterKey(wide)).toByteArray()))
@@ -524,43 +563,25 @@ bool MainWindow::applyListLayout()
         m_list->setItemDelegate(m_cards ? m_cardDelegate : m_tableDelegate);
         h->setVisible(!m_cards);
         m_listModel->setColumns(columns);
-        for (int i = 0; i < columns.size(); ++i) {
-            switch (columns[i]) {
-            case C::Flag:
-            case C::Attachment:
-                h->setSectionResizeMode(i, QHeaderView::Fixed);
-                h->resizeSection(i, 28);
-                break;
-            case C::Subject:
-                h->setSectionResizeMode(i, QHeaderView::Stretch);
-                break;
-            case C::Date:
-                h->setSectionResizeMode(i, QHeaderView::Interactive);
-                h->resizeSection(i, 130);
-                break;
-            case C::Size:
-                h->setSectionResizeMode(i, QHeaderView::Interactive);
-                h->resizeSection(i, 80);
-                break;
-            default:
-                h->setSectionResizeMode(i, QHeaderView::Interactive);
-                h->resizeSection(i, wide ? 140 : 220);
-                break;
+        if (m_cards) {
+            // A hidden header isn't told the width; QHeaderView looks it up.
+            m_header->setColumns({}, -1);
+            h->setSectionResizeMode(QHeaderView::Stretch);
+        } else {
+            QList<look::ColumnHeader::Column> widths;
+            for (const C c : columns) {
+                const bool icon = c == C::Flag || c == C::Attachment;
+                const int standard = icon ? 28 : c == C::Date ? 130 : c == C::Size ? 80 : wide ? 140 : 220;
+                // Bounded: the file could say anything.
+                const int width = icon ? standard : qBound(48, m_settings->value(widthKey(c, wide), standard).toInt(), 2000);
+                widths << look::ColumnHeader::Column{width, standard, icon};
             }
-        }
-        QVariant saved = m_settings->value(headerKey(columns, wide));
-        // Before columns were configurable, the (then fixed) default layout
-        // was saved under "listHeader".
-        if (!saved.isValid() && headerKey(columns, wide) == u"listHeader/flag-subject-correspondent-date-attachment")
-            saved = m_settings->value(QStringLiteral("listHeader"));
-        if (saved.isValid())
-            h->restoreState(saved.toByteArray());
-        // The config decides which columns show and in what order, whatever
-        // the saved state says.
-        h->setSectionsMovable(false);
-        for (int i = 0; i < columns.size(); ++i) {
-            h->setSectionHidden(i, false);
-            h->moveSection(h->visualIndex(i), i);
+            // The subject takes the remaining space, else the first text.
+            qsizetype fill = columns.indexOf(C::Subject);
+            for (qsizetype i = 0; fill < 0 && i < widths.size(); ++i)
+                if (!widths[i].fixed)
+                    fill = i;
+            m_header->setColumns(widths, static_cast<int>(qMax(fill, 0)));
         }
     }
 
@@ -1003,6 +1024,23 @@ void MainWindow::showAutocrypt()
     }
     auto *d = new AutocryptDialog(accounts, m_folder.account, this);
     d->open();
+}
+
+void MainWindow::showConfig(const QString &account)
+{
+    for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (auto *c = qobject_cast<ConfigWindow *>(w); c && c->account() == account) {
+            c->showNormal();
+            c->raise();
+            c->activateWindow();
+            return;
+        }
+    }
+    QString name;
+    for (const auto &a : core().accounts())
+        if (qs(a.id) == account)
+            name = qs(a.name);
+    (new ConfigWindow(account, name))->show();
 }
 
 void MainWindow::deleteSelected()

@@ -1,5 +1,7 @@
 #include "sourcewindow.h"
 
+#include "look.h"
+
 #include <QAction>
 #include <QCheckBox>
 #include <QClipboard>
@@ -39,16 +41,14 @@ void showMessageSource(QWidget *parent, const Key &key, const QString &subject)
 SourceHighlighter::SourceHighlighter(QTextDocument *document, QList<ffi::SourceLine> lines, const QPalette &palette)
     : QSyntaxHighlighter(document), m_lines(std::move(lines))
 {
-    // Readable on light and dark color schemes.
-    const bool dark = palette.color(QPalette::Base).lightness() < 128;
     m_name.setFontWeight(QFont::Bold);
-    m_name.setForeground(dark ? QColor(0x7c, 0xb7, 0xff) : QColor(0x1d, 0x5f, 0xa8));
+    m_name.setForeground(look::ink(palette, look::Ink::Blue));
     m_boundary.setFontWeight(QFont::Bold);
-    m_boundary.setForeground(dark ? QColor(0xff, 0xb8, 0x6c) : QColor(0xb3, 0x59, 0x00));
+    m_boundary.setForeground(look::ink(palette, look::Ink::Orange));
     m_encoded.setForeground(palette.color(QPalette::PlaceholderText));
-    m_quote.setForeground(dark ? QColor(0x8f, 0xd1, 0x8f) : QColor(0x2e, 0x7d, 0x32));
+    m_quote.setForeground(look::ink(palette, look::Ink::Green));
     m_armor.setFontWeight(QFont::Bold);
-    m_armor.setForeground(dark ? QColor(0xd7, 0xa6, 0xff) : QColor(0x7b, 0x3f, 0xa0));
+    m_armor.setForeground(look::ink(palette, look::Ink::Purple));
 }
 
 void SourceHighlighter::highlightBlock(const QString &text)
