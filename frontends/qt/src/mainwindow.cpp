@@ -300,6 +300,29 @@ void MainWindow::createActions()
         m_view->addAction(a);
     }
 
+    // The same in the message itself. These act on the message shown, never on
+    // the selection, which can be several messages.
+    auto viewAction = [this](const QAction *like, const QString &tip, void (*run)(const Key &)) {
+        auto *a = new QAction(like->icon(), like->text(), this);
+        a->setToolTip(tip);
+        connect(a, &QAction::triggered, this, [this, run] {
+            if (const Key key = m_view->currentKey(); key.valid())
+                run(key);
+        });
+        m_view->addMessageAction(a);
+        return a;
+    };
+    viewAction(m_forwardAct, tr("Forward this message"),
+               [](const Key &key) { core().prepare_reply(key.toFfi(), ffi::ReplyMode::Forward); });
+    m_archiveShownAct = viewAction(m_archiveAct, tr("Archive this message"), [](const Key &key) {
+        const auto keys = toFfi({key});
+        core().archive_messages(slice(keys));
+    });
+    viewAction(m_deleteAct, tr("Delete this message"), [](const Key &key) {
+        const auto keys = toFfi({key});
+        core().delete_messages(slice(keys));
+    });
+
     QToolBar *tb = addToolBar(tr("Main"));
     tb->setObjectName(QStringLiteral("mainToolBar"));
     tb->setMovable(false);
@@ -951,10 +974,11 @@ void MainWindow::updateActions()
         if (qs(a.id) == m_folder.account)
             canArchive = a.can_archive;
     m_archiveAct->setEnabled(any && canArchive);
-    m_archiveAct->setToolTip(canArchive || m_folder.account.isEmpty()
-                                 ? tr("Archive (A)")
-                                 : tr("No archive folder configured for this account.\n"
-                                      "Add for example archive = \"Archive/{year}\" to its account file."));
+    const QString why = tr("No archive folder configured for this account.\n"
+                           "Add for example archive = \"Archive/{year}\" to its account file.");
+    m_archiveAct->setToolTip(canArchive || m_folder.account.isEmpty() ? tr("Archive (A)") : why);
+    m_archiveShownAct->setEnabled(canArchive);
+    m_archiveShownAct->setToolTip(canArchive ? tr("Archive this message") : why);
 }
 
 // ---------------------------------------------------------------- actions

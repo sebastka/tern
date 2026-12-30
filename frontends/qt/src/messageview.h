@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 
+class QBoxLayout;
 class QLabel;
 class QHBoxLayout;
 class QScrollArea;
@@ -86,6 +87,8 @@ public:
     // All header fields instead of From/To/Cc/Date (kept across messages).
     bool showsAllHeaders() const;
     void setShowAllHeaders(bool on);
+    // A button for the displayed message, next to its subject.
+    void addMessageAction(QAction *action);
     // Scroll by about a page. `atEnd` is called instead if there is nothing
     // left to scroll in that direction.
     void scrollPage(bool down, const std::function<void()> &atEnd = {});
@@ -101,6 +104,7 @@ Q_SIGNALS:
 
 protected:
     void changeEvent(QEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 private:
     void load();
@@ -127,6 +131,9 @@ private:
     QWidget *m_header = nullptr;
     // Hairline between header and message.
     QWidget *m_line = nullptr;
+    // Subject and buttons; the buttons go below it in a narrow pane.
+    QBoxLayout *m_titleRow = nullptr;
+    QHBoxLayout *m_actionButtons = nullptr;
     QLabel *m_subject = nullptr;
     // Sender block: avatar, name, address, date, recipient summary.
     QWidget *m_senderBlock = nullptr;
